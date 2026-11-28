@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { GitService, BranchInfo, CommitInfo } from './gitService';
 import { lookupDefaultTarget, DefaultTargetLookup } from './defaultTarget';
+import { resolveBranchTarget } from './branchComparison';
 
 interface BranchPickItem extends vscode.QuickPickItem {
   ref?: string;
@@ -24,6 +25,8 @@ export interface PickedRef {
   display: string;
   /** Original branch name if the user picked from the branch list. */
   branch?: string;
+  /** Pinned HEAD for a three-dot branch review; absent for working-tree diffs. */
+  head?: string;
 }
 
 export class RefPicker {
@@ -55,8 +58,7 @@ export class RefPicker {
     });
     if (!picked?.ref) return undefined;
     try {
-      const sha = await this.git.verifyRef(repoRoot, picked.ref);
-      return { ref: sha, display: picked.ref, branch: picked.ref };
+      return await resolveBranchTarget(this.git, repoRoot, picked.ref);
     } catch (err) {
       void vscode.window.showErrorMessage(
         err instanceof Error ? err.message : `GitDiff: cannot resolve ${picked.ref}`,
@@ -90,7 +92,10 @@ export class RefPicker {
   async pickAny(fileUri: vscode.Uri): Promise<PickedRef | undefined> {
     const selection = await runTargetChooser(this.loadChooserExtras(fileUri));
     if (!selection) return undefined;
-    if (selection.defaultTarget) return selection.defaultTarget;
+    if (selection.defaultTarget) {
+      const picked = selection.defaultTarget;
+      return picked.branch ? this.resolveTypedTarget(fileUri, picked.branch) : picked;
+    }
     if (selection.openSettings) {
       await vscode.commands.executeCommand('gitdiff.openSettings');
       return undefined;
@@ -153,7 +158,12 @@ export class RefPicker {
     }
     const isBranch = await this.git.isBranch(repoRoot, typed).catch(() => false);
     if (isBranch) {
-      return { ref: full, display: typed, branch: typed };
+      try {
+        return await resolveBranchTarget(this.git, repoRoot, typed);
+      } catch (err) {
+        void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+        return undefined;
+      }
     }
     // A SHA prefix reads better shortened from the *full* SHA; any other
     // revision (tag, HEAD~2, …) is most recognizable as what the user typed.
