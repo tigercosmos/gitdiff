@@ -314,3 +314,99 @@ describe('webview file tree — collapse survives compaction', () => {
     assert.deepStrictEqual(JSON.parse(rows(dom)[0].getAttribute('data-chain')!), ['a', 'a/b', 'a/b/c']);
   });
 });
+
+describe('webview line counts', () => {
+  const FILES = [
+    { relPath: 'src/util/glob.ts', status: 'M', counts: { added: 10, deleted: 2 } },
+    { relPath: 'src/a.ts', status: 'M', counts: { added: 1, deleted: 0 } },
+    { relPath: 'logo.png', status: 'M', counts: 'binary' },
+    { relPath: 'b.ts', status: '?', counts: { added: 1234, deleted: 0 } },
+  ];
+  const row = (dom: ReturnType<typeof runWebviewScript>, key: string): FakeElement => {
+    const hit = rows(dom).find((r) => r.getAttribute('data-rel') === key || r.getAttribute('data-dir') === key);
+    assert.ok(hit, `expected a row for ${key}`);
+    return hit;
+  };
+  const loc = (el: FakeElement): string | undefined => el.find('.loc')?.textContent;
+
+  it('shows the file count and the +added -deleted total under the target bar', () => {
+    const dom = runWebviewScript(HTML);
+    dom.send(filesMessage({ files: FILES }));
+    const summary = dom.byId.get('summary') as FakeElement;
+    assert.strictEqual(summary.style.display, '');
+    assert.strictEqual(summary.textContent, '4 files +1,245\u22122');
+  });
+
+  it('shows each file its own counts and a binary file as binary', () => {
+    const dom = runWebviewScript(HTML);
+    dom.send(filesMessage({ files: FILES }));
+    assert.strictEqual(loc(row(dom, 'src/a.ts')), '+1\u22120');
+    assert.strictEqual(loc(row(dom, 'b.ts')), '+1,234\u22120');
+    assert.strictEqual(loc(row(dom, 'logo.png')), 'binary');
+    assert.strictEqual(row(dom, 'src/a.ts').find('.loc-add')?.textContent, '+1');
+    assert.strictEqual(row(dom, 'src/a.ts').find('.loc-del')?.textContent, '\u22120');
+  });
+
+  it('sums every file under a folder into the folder row', () => {
+    const dom = runWebviewScript(HTML);
+    dom.send(init('tree'));
+    dom.send(filesMessage({ files: FILES }));
+    assert.strictEqual(loc(row(dom, 'src')), '+11\u22122');
+    assert.strictEqual(loc(row(dom, 'src/util')), '+10\u22122');
+  });
+
+  it('keeps the folder sum when the folder is collapsed', () => {
+    const dom = runWebviewScript(HTML, { collapsed: ['src'] });
+    dom.send(init('tree'));
+    dom.send(filesMessage({ files: FILES }));
+    assert.deepStrictEqual(outline(dom), ['D 0 src', 'F 0 b.ts', 'F 0 logo.png']);
+    assert.strictEqual(loc(row(dom, 'src')), '+11\u22122');
+  });
+
+  it('shows counts in list mode too', () => {
+    const dom = runWebviewScript(HTML);
+    dom.send(init('list'));
+    dom.send(filesMessage({ files: FILES }));
+    assert.strictEqual(loc(row(dom, 'src/util/glob.ts')), '+10\u22122');
+  });
+
+  it('shows nothing for a file without counts, and no summary when no file has any', () => {
+    const dom = runWebviewScript(HTML);
+    dom.send(filesMessage({ files: [{ relPath: 'src/a.ts', status: 'M' }] }));
+    assert.strictEqual(row(dom, 'src/a.ts').find('.loc'), undefined);
+    assert.strictEqual(loc(row(dom, 'src')), undefined);
+    assert.strictEqual((dom.byId.get('summary') as FakeElement).style.display, 'none');
+  });
+
+  it('hides and re-shows the counts on a lineCounts message, without a new files message', () => {
+    const dom = runWebviewScript(HTML);
+    dom.send(filesMessage({ files: FILES }));
+    dom.send({ type: 'lineCounts', show: false });
+    assert.strictEqual(row(dom, 'src/a.ts').find('.loc'), undefined);
+    assert.strictEqual(loc(row(dom, 'src')), undefined);
+    assert.strictEqual((dom.byId.get('summary') as FakeElement).style.display, 'none');
+    assert.strictEqual((dom.state as { showLineCounts: boolean }).showLineCounts, false);
+    dom.send({ type: 'lineCounts', show: true });
+    assert.strictEqual(loc(row(dom, 'src/a.ts')), '+1\u22120');
+  });
+
+  it('honours showLineCounts from init and from persisted webview state', () => {
+    const fromInit = runWebviewScript(HTML);
+    fromInit.send({ ...init('tree'), showLineCounts: false });
+    fromInit.send(filesMessage({ files: FILES }));
+    assert.strictEqual(row(fromInit, 'src/a.ts').find('.loc'), undefined);
+
+    const fromState = runWebviewScript(HTML, { showLineCounts: false });
+    fromState.send(filesMessage({ files: FILES }));
+    assert.strictEqual(row(fromState, 'src/a.ts').find('.loc'), undefined);
+  });
+
+  it('hides the summary while there is no target or the list is loading', () => {
+    const dom = runWebviewScript(HTML);
+    dom.send(filesMessage({ files: FILES }));
+    dom.send(filesMessage({ files: [], loading: true }));
+    assert.strictEqual((dom.byId.get('summary') as FakeElement).style.display, 'none');
+    dom.send({ type: 'files', hasTarget: false, targetLabel: '', files: [] });
+    assert.strictEqual((dom.byId.get('summary') as FakeElement).style.display, 'none');
+  });
+});

@@ -16,7 +16,7 @@
     "changed files",
     "merge"
   ],
-  "version": "0.12.1",
+  "version": "0.13.0",
   "publisher": "tigercosmos",
   "icon": "icons/activity.png",
   "engines": {
@@ -103,6 +103,16 @@
         "command": "gitdiff.changedFiles.viewAsList",
         "title": "GitDiff: View Changed Files as List",
         "icon": "$(list-flat)"
+      },
+      {
+        "command": "gitdiff.changedFiles.showLineCounts",
+        "title": "GitDiff: Show Line Counts",
+        "icon": "$(symbol-numeric)"
+      },
+      {
+        "command": "gitdiff.changedFiles.hideLineCounts",
+        "title": "GitDiff: Hide Line Counts",
+        "icon": "$(eye-closed)"
       }
     ],
     "viewsContainers": {
@@ -200,6 +210,16 @@
         {
           "command": "gitdiff.changedFiles.viewAsTree",
           "when": "view == gitdiff.changedFiles && gitdiff.viewMode == list",
+          "group": "navigation@0"
+        },
+        {
+          "command": "gitdiff.changedFiles.showLineCounts",
+          "when": "view == gitdiff.changedFiles && !gitdiff.showLineCounts",
+          "group": "navigation@0"
+        },
+        {
+          "command": "gitdiff.changedFiles.hideLineCounts",
+          "when": "view == gitdiff.changedFiles && gitdiff.showLineCounts",
           "group": "navigation@0"
         },
         {
