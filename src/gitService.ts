@@ -51,6 +51,48 @@ export function parseNameStatusZ(
   return out;
 }
 
+/** Lines added and deleted in one file, or `'binary'` when git counts no lines. */
+export type LineCounts = { added: number; deleted: number } | 'binary';
+
+/** One file of `git diff --numstat`. */
+export interface NumstatEntry {
+  relPath: string;
+  counts: LineCounts;
+}
+
+/**
+ * Parse `git diff --numstat -z` output. A plain entry is
+ * `<added>\t<deleted>\t<path>NUL`; a rename or copy leaves the path empty
+ * and appends `<old>NUL<new>NUL`. We keep the new path, matching
+ * parseNameStatusZ. A binary file has `-` for both counts.
+ */
+export function parseNumstatZ(text: string): NumstatEntry[] {
+  if (!text) return [];
+  const parts = text.split('\0');
+  const out: NumstatEntry[] = [];
+  let i = 0;
+  while (i < parts.length) {
+    const head = parts[i++];
+    if (!head) continue;
+    const m = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(head);
+    if (!m) continue;
+    let relPath = m[3];
+    if (relPath === '') {
+      i++; // old path
+      relPath = parts[i++] ?? '';
+      if (!relPath) continue;
+    }
+    out.push({
+      relPath,
+      counts:
+        m[1] === '-' || m[2] === '-'
+          ? 'binary'
+          : { added: Number(m[1]), deleted: Number(m[2]) },
+    });
+  }
+  return out;
+}
+
 export interface CommitInfo {
   shortSha: string;
   /** Full 40-char SHA, included so callers can match either form. */
@@ -596,6 +638,20 @@ export class GitService {
       repoRoot,
     );
     return parseNameStatusZ(r.stdout.toString('utf8'));
+  }
+
+  /**
+   * Per-file added/deleted line counts between `ref` and the working tree.
+   * Same diff (and the same `diff.renames` handling) as listChangedPaths, so
+   * the paths line up with its rows.
+   */
+  async diffNumstat(repoRoot: string, ref: string): Promise<NumstatEntry[]> {
+    const r = await execGit(
+      this.gitPath(),
+      ['diff', '--numstat', '-z', '--end-of-options', ref],
+      repoRoot,
+    );
+    return parseNumstatZ(r.stdout.toString('utf8'));
   }
 
   /** Untracked files (excluding ignored), repo-relative POSIX paths. */

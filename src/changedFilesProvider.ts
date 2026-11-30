@@ -579,6 +579,24 @@ function sanitizeViewMode(v: unknown): ViewMode {
   return v === 'list' || v === 'tree' ? v : DEFAULT_VIEW_MODE;
 }
 
+/** Run `fn` over `items`, at most `limit` at a time, stopping early once `isCancelled()`. */
+async function mapPool<T>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<void>,
+  isCancelled: () => boolean,
+): Promise<void> {
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length && !isCancelled()) {
+      await fn(items[next++]);
+    }
+  };
+  const workers: Promise<void>[] = [];
+  for (let i = 0; i < Math.min(limit, items.length); i++) workers.push(worker());
+  await Promise.all(workers);
+}
+
 function filterEquals(a: FilterState, b: FilterState): boolean {
   return (
     a.search === b.search &&
@@ -636,21 +654,16 @@ export async function filterFiles(
   const regex = compiled.regex;
   const isCancelled = options.isCancelled ?? (() => false);
   const matched: ChangedFile[] = [];
-  let nextIndex = 0;
-
-  // Bounded-concurrency worker pool. Each worker grabs the next index, does
-  // its readFile/test, and yields cancellation checkpoints between candidates
-  // so a superseded scan stops quickly instead of running to completion.
-  async function worker(): Promise<void> {
-    while (true) {
-      if (isCancelled()) return;
-      const i = nextIndex++;
-      if (i >= pathOk.length) return;
-      const f = pathOk[i];
-      if (f.status === 'D') continue;
+  // Each file yields cancellation checkpoints between its awaits, so a
+  // superseded scan stops quickly instead of running to completion.
+  await mapPool(
+    pathOk,
+    CONTENT_SCAN_CONCURRENCY,
+    async (f) => {
+      if (f.status === 'D') return;
       try {
         const stat = await fs.promises.stat(f.absPath);
-        if (!stat.isFile() || stat.size > MAX_SEARCH_FILE_BYTES) continue;
+        if (!stat.isFile() || stat.size > MAX_SEARCH_FILE_BYTES) return;
         if (isCancelled()) return;
         const content = await fs.promises.readFile(f.absPath, 'utf8');
         if (isCancelled()) return;
@@ -658,13 +671,9 @@ export async function filterFiles(
       } catch {
         // Permission denied, symlink to non-existent target, etc.
       }
-    }
-  }
-
-  const workers: Promise<void>[] = [];
-  const n = Math.min(CONTENT_SCAN_CONCURRENCY, pathOk.length);
-  for (let i = 0; i < n; i++) workers.push(worker());
-  await Promise.all(workers);
+    },
+    isCancelled,
+  );
   matched.sort(byRelPath);
   return { files: matched };
 }

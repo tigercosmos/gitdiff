@@ -8,11 +8,13 @@ export type BlobKind = 'text' | 'binary' | 'nonUtf8';
 
 const SNIFF_BYTES = 8 * 1024;
 
+/** True when the first ~8KB hold a NUL byte: git's test for a binary file. */
+export function hasNulInSniff(buf: Buffer): boolean {
+  return buf.subarray(0, SNIFF_BYTES).includes(0);
+}
+
 export function classifyBlob(buf: Buffer): BlobKind {
-  const head = buf.subarray(0, Math.min(buf.length, SNIFF_BYTES));
-  for (let i = 0; i < head.length; i++) {
-    if (head[i] === 0) return 'binary';
-  }
+  if (hasNulInSniff(buf)) return 'binary';
   // No NULs — try strict UTF-8.
   try {
     const decoder = new TextDecoder('utf-8', { fatal: true });
