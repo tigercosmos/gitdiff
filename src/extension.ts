@@ -50,6 +50,15 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
     void vscode.commands.executeCommand('setContext', 'gitdiff.viewMode', changedFiles.getViewMode());
   };
   syncViewModeContext();
+  // Drives which of Show/Hide Line Counts the view's title bar shows.
+  const syncLineCountsContext = (): void => {
+    void vscode.commands.executeCommand(
+      'setContext',
+      'gitdiff.showLineCounts',
+      changedFiles.getShowLineCounts(),
+    );
+  };
+  syncLineCountsContext();
   context.subscriptions.push(
     changedFiles,
     changedFiles.onDidChangeTarget(syncHasTargetContext),
@@ -59,6 +68,13 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
     ),
     vscode.commands.registerCommand('gitdiff.changedFiles.viewAsList', () =>
       changedFiles.setViewMode('list'),
+    ),
+    changedFiles.onDidChangeShowLineCounts(syncLineCountsContext),
+    vscode.commands.registerCommand('gitdiff.changedFiles.showLineCounts', () =>
+      changedFiles.setShowLineCounts(true),
+    ),
+    vscode.commands.registerCommand('gitdiff.changedFiles.hideLineCounts', () =>
+      changedFiles.setShowLineCounts(false),
     ),
     // Commit/checkout detected by the sidebar's repo watcher: blame results
     // for unchanged buffers may now differ — drop the blame caches.

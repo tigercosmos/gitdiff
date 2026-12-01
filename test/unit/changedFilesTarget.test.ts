@@ -24,26 +24,37 @@ const fakeGit = {
   listChangedPaths: async () => [{ relPath: 'src/a.ts', status: 'M' as const }],
   listUntrackedPaths: async () => [],
   listWorktrees: async () => [],
+  diffNumstat: async () => [{ relPath: 'src/a.ts', counts: { added: 3, deleted: 1 } }],
 };
 
-function setup(git: object = fakeGit): { provider: any; posted: Msg[] } {
+interface Harness {
+  provider: any;
+  posted: Msg[];
+  store: Map<string, unknown>;
+  /** Deliver a message from the webview to the provider. */
+  send: (m: Msg) => void;
+}
+
+function setup(git: object = fakeGit, seed: Record<string, unknown> = {}): Harness {
   const posted: Msg[] = [];
+  const store = new Map<string, unknown>(Object.entries(seed));
   const memento = {
-    store: new Map<string, unknown>(),
-    get(key: string) {
-      return this.store.get(key);
-    },
-    async update(key: string, value: unknown) {
-      this.store.set(key, value);
+    get: (key: string) => store.get(key),
+    update: async (key: string, value: unknown) => {
+      store.set(key, value);
     },
   };
+  let send: (m: Msg) => void = () => {};
   const provider = new ChangedFilesProvider(git, memento, stub.Uri.file('/ext'));
   provider.resolveWebviewView({
     webview: {
       options: {},
       html: '',
       cspSource: 'vscode-webview://test',
-      onDidReceiveMessage: () => ({ dispose() {} }),
+      onDidReceiveMessage: (cb: (m: Msg) => void) => {
+        send = cb;
+        return { dispose() {} };
+      },
       postMessage: (m: Msg) => {
         posted.push(m);
         return Promise.resolve(true);
@@ -53,7 +64,7 @@ function setup(git: object = fakeGit): { provider: any; posted: Msg[] } {
     onDidDispose: () => ({ dispose() {} }),
     onDidChangeVisibility: () => ({ dispose() {} }),
   });
-  return { provider, posted };
+  return { provider, posted, store, send: (m) => send(m) };
 }
 
 function lastFilesMessage(posted: Msg[]): Msg {
@@ -156,51 +167,23 @@ describe('ChangedFilesProvider target messages', () => {
 });
 
 describe('ChangedFilesProvider view mode', () => {
-  function setupWith(seed: Record<string, unknown>): { provider: any; posted: Msg[]; store: Map<string, unknown> } {
-    const posted: Msg[] = [];
-    const store = new Map<string, unknown>(Object.entries(seed));
-    const memento = {
-      get: (key: string) => store.get(key),
-      update: async (key: string, value: unknown) => {
-        store.set(key, value);
-      },
-    };
-    const provider = new ChangedFilesProvider(fakeGit, memento, stub.Uri.file('/ext'));
-    provider.resolveWebviewView({
-      webview: {
-        options: {},
-        html: '',
-        cspSource: 'vscode-webview://test',
-        onDidReceiveMessage: () => ({ dispose() {} }),
-        postMessage: (m: Msg) => {
-          posted.push(m);
-          return Promise.resolve(true);
-        },
-      },
-      visible: true,
-      onDidDispose: () => ({ dispose() {} }),
-      onDidChangeVisibility: () => ({ dispose() {} }),
-    });
-    return { provider, posted, store };
-  }
-
   it('defaults to the tree layout', () => {
-    const { provider } = setupWith({});
+    const { provider } = setup();
     assert.strictEqual(provider.getViewMode(), 'tree');
     provider.dispose();
   });
 
   it('restores a persisted layout and ignores garbage in workspaceState', () => {
-    const list = setupWith({ 'gitdiff.changedFiles.viewMode': 'list' });
+    const list = setup(fakeGit, { 'gitdiff.changedFiles.viewMode': 'list' });
     assert.strictEqual(list.provider.getViewMode(), 'list');
     list.provider.dispose();
-    const junk = setupWith({ 'gitdiff.changedFiles.viewMode': { nope: 1 } });
+    const junk = setup(fakeGit, { 'gitdiff.changedFiles.viewMode': { nope: 1 } });
     assert.strictEqual(junk.provider.getViewMode(), 'tree');
     junk.provider.dispose();
   });
 
   it('persists a toggle, tells the webview, and fires the change event', async () => {
-    const { provider, posted, store } = setupWith({});
+    const { provider, posted, store } = setup();
     const fired: string[] = [];
     provider.onDidChangeViewMode((m: string) => fired.push(m));
     await provider.setViewMode('list');
@@ -214,6 +197,154 @@ describe('ChangedFilesProvider view mode', () => {
     await provider.setViewMode('list');
     assert.deepStrictEqual(fired, ['list']);
     assert.strictEqual(posted.filter((m) => m.type === 'viewMode').length, 1);
+    provider.dispose();
+  });
+});
+
+describe('ChangedFilesProvider line counts', () => {
+  const LINE_COUNTS_KEY = 'gitdiff.changedFiles.showLineCounts';
+
+  it('are shown by default and a persisted choice is restored', () => {
+    const def = setup();
+    assert.strictEqual(def.provider.getShowLineCounts(), true);
+    def.provider.dispose();
+    const off = setup(fakeGit, { [LINE_COUNTS_KEY]: false });
+    assert.strictEqual(off.provider.getShowLineCounts(), false);
+    off.provider.dispose();
+    const junk = setup(fakeGit, { [LINE_COUNTS_KEY]: 'nope' });
+    assert.strictEqual(junk.provider.getShowLineCounts(), true);
+    junk.provider.dispose();
+  });
+
+  it('attaches numstat counts to each file row', async () => {
+    const { provider, posted } = setup();
+    await provider.setTarget(TARGET, '/repo');
+    assert.deepStrictEqual(lastFilesMessage(posted).files, [
+      { relPath: 'src/a.ts', status: 'M', counts: { added: 3, deleted: 1 } },
+    ]);
+    provider.dispose();
+  });
+
+  it('passes a binary file through as binary', async () => {
+    const git = {
+      ...fakeGit,
+      diffNumstat: async () => [{ relPath: 'src/a.ts', counts: 'binary' }],
+    };
+    const { provider, posted } = setup(git);
+    await provider.setTarget(TARGET, '/repo');
+    assert.deepStrictEqual(lastFilesMessage(posted).files, [
+      { relPath: 'src/a.ts', status: 'M', counts: 'binary' },
+    ]);
+    provider.dispose();
+  });
+
+  it('still lists the files when numstat fails', async () => {
+    const git = {
+      ...fakeGit,
+      diffNumstat: async () => {
+        throw new Error('boom');
+      },
+    };
+    const { provider, posted } = setup(git);
+    await provider.setTarget(TARGET, '/repo');
+    assert.deepStrictEqual(lastFilesMessage(posted).files, [{ relPath: 'src/a.ts', status: 'M' }]);
+    provider.dispose();
+  });
+
+  it('skips numstat while hidden, and re-lists with counts when shown', async () => {
+    let numstatCalls = 0;
+    const git = {
+      ...fakeGit,
+      diffNumstat: async () => {
+        numstatCalls++;
+        return fakeGit.diffNumstat();
+      },
+    };
+    const { provider, posted, store } = setup(git, { [LINE_COUNTS_KEY]: false });
+    const fired: boolean[] = [];
+    provider.onDidChangeShowLineCounts((v: boolean) => fired.push(v));
+    await provider.setTarget(TARGET, '/repo');
+    assert.strictEqual(numstatCalls, 0);
+    assert.deepStrictEqual(lastFilesMessage(posted).files, [{ relPath: 'src/a.ts', status: 'M' }]);
+
+    await provider.setShowLineCounts(true);
+    assert.strictEqual(store.get(LINE_COUNTS_KEY), true);
+    assert.deepStrictEqual(fired, [true]);
+    assert.deepStrictEqual(posted.filter((m) => m.type === 'lineCounts'), [
+      { type: 'lineCounts', show: true },
+    ]);
+    assert.strictEqual(numstatCalls, 1);
+    assert.deepStrictEqual(lastFilesMessage(posted).files, [
+      { relPath: 'src/a.ts', status: 'M', counts: { added: 3, deleted: 1 } },
+    ]);
+
+    // Hiding is webview-only: no re-list. Showing again reuses the counts
+    // the list still holds.
+    await provider.setShowLineCounts(false);
+    await provider.setShowLineCounts(true);
+    assert.strictEqual(numstatCalls, 1);
+    assert.deepStrictEqual(fired, [true, false, true]);
+    provider.dispose();
+  });
+
+  // Hide, start a refresh, show before it lands: the count-less refresh must
+  // not be the list that ends up on screen.
+  it('re-lists with counts when shown while a count-less refresh is running', async () => {
+    // While `gated`, each listChangedPaths call waits for its own release.
+    let gated = false;
+    const gates: Array<() => void> = [];
+    const git = {
+      ...fakeGit,
+      listChangedPaths: async () => {
+        if (gated) await new Promise<void>((r) => gates.push(r));
+        return fakeGit.listChangedPaths();
+      },
+    };
+    const { provider, posted } = setup(git);
+    await provider.setTarget(TARGET, '/repo');
+    await provider.setShowLineCounts(false);
+    gated = true;
+    const countless = provider.refresh();
+    await new Promise((r) => setImmediate(r));
+    const shown = provider.setShowLineCounts(true);
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(gates.length, 2, 'showing the counts must start a new list build');
+    // Let the newer build land first, then the stale count-less one.
+    gates[1]();
+    await shown;
+    gates[0]();
+    await countless;
+    assert.deepStrictEqual(lastFilesMessage(posted).files, [
+      { relPath: 'src/a.ts', status: 'M', counts: { added: 3, deleted: 1 } },
+    ]);
+    provider.dispose();
+  });
+
+  it('counts the lines of untracked files as added lines', async () => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitdiff-loc-'));
+    try {
+      fs.writeFileSync(path.join(root, 'new.txt'), 'one\ntwo\nthree');
+      const git = { ...fakeGit, listUntrackedPaths: async () => ['new.txt'] };
+      const { provider, posted } = setup(git);
+      await provider.setTarget(TARGET, root);
+      assert.deepStrictEqual(lastFilesMessage(posted).files, [
+        { relPath: 'new.txt', status: '?', counts: { added: 3, deleted: 0 } },
+        { relPath: 'src/a.ts', status: 'M', counts: { added: 3, deleted: 1 } },
+      ]);
+      provider.dispose();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('sends the setting to the webview on init', async () => {
+    const { provider, posted, send } = setup(fakeGit, { [LINE_COUNTS_KEY]: false });
+    send({ type: 'ready' });
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(posted.find((m) => m.type === 'init')?.showLineCounts, false);
     provider.dispose();
   });
 });

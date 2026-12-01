@@ -2,7 +2,8 @@ import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { GitService } from './gitService';
+import { GitService, type LineCounts } from './gitService';
+import { hasNulInSniff } from './util/encoding';
 import { compilePatterns } from './util/glob';
 import { compileSearch } from './util/search';
 import type { PickedRef } from './refPicker';
@@ -15,7 +16,14 @@ export interface ChangedFile {
   status: ChangeStatus;
   /** For a rename (`R`), the file's path at the comparison target. */
   origPath?: string;
+  /**
+   * Lines added/deleted vs the target. Set only while line counts are shown;
+   * undefined when unknown (counting failed, file too large, …).
+   */
+  counts?: LineCounts;
 }
+
+export type WebviewFile = Pick<ChangedFile, 'relPath' | 'status' | 'counts'>;
 
 export interface FilterState {
   search: string;
@@ -34,12 +42,16 @@ export interface FilterState {
  */
 export type ViewMode = 'tree' | 'list';
 export const DEFAULT_VIEW_MODE: ViewMode = 'tree';
+export const DEFAULT_SHOW_LINE_COUNTS = true;
 
 const STATE_KEY = 'gitdiff.changedFiles.target';
 const FILTER_KEY = 'gitdiff.changedFiles.filter';
 const VIEW_MODE_KEY = 'gitdiff.changedFiles.viewMode';
+const LINE_COUNTS_KEY = 'gitdiff.changedFiles.showLineCounts';
 /** Skip content search on files larger than this (5 MB). */
 const MAX_SEARCH_FILE_BYTES = 5 * 1024 * 1024;
+/** Skip counting lines of untracked files larger than this (20 MB). */
+const MAX_COUNT_FILE_BYTES = 20 * 1024 * 1024;
 
 export const DEFAULT_FILTER: FilterState = {
   search: '',
@@ -59,7 +71,7 @@ interface PersistedTarget {
 
 interface FilesMessage {
   type: 'files';
-  files: Array<{ relPath: string; status: ChangeStatus }>;
+  files: WebviewFile[];
   hasTarget: boolean;
   targetLabel: string;
   loading?: boolean;
@@ -81,6 +93,7 @@ interface InitMessage {
   type: 'init';
   filter: FilterState;
   viewMode: ViewMode;
+  showLineCounts: boolean;
 }
 
 /** Lightweight update of just the highlighted row, no list rebuild. */
@@ -95,7 +108,18 @@ interface ViewModeMessage {
   viewMode: ViewMode;
 }
 
-type OutgoingMessage = FilesMessage | InitMessage | ActiveFileMessage | ViewModeMessage;
+/** Show or hide the line counts; the webview re-renders from the list it holds. */
+interface LineCountsMessage {
+  type: 'lineCounts';
+  show: boolean;
+}
+
+type OutgoingMessage =
+  | FilesMessage
+  | InitMessage
+  | ActiveFileMessage
+  | ViewModeMessage
+  | LineCountsMessage;
 
 export const VIEW_ID = 'gitdiff.changedFiles';
 
@@ -123,9 +147,21 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
   private readonly _onDidChangeViewMode = new vscode.EventEmitter<ViewMode>();
   readonly onDidChangeViewMode = this._onDidChangeViewMode.event;
 
+  /** Fires after line counts are shown or hidden; mirrored into a context key. */
+  private readonly _onDidChangeShowLineCounts = new vscode.EventEmitter<boolean>();
+  readonly onDidChangeShowLineCounts = this._onDidChangeShowLineCounts.event;
+
   private target: PersistedTarget | undefined;
   private filter: FilterState;
   private viewMode: ViewMode;
+  private showLineCounts: boolean;
+  /**
+   * True when the latest list build, finished or still running, collects
+   * line counts. Showing the counts needs a new build unless this is set.
+   */
+  private listWithCounts = false;
+  /** Untracked files' line counts, reused while a file's size and mtime hold. */
+  private readonly untrackedCounts = new Map<string, CachedLineCounts>();
   private view: vscode.WebviewView | undefined;
   private files: ChangedFile[] = [];
   /**
@@ -166,6 +202,9 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
     const persistedFilter = workspaceState.get<Partial<FilterState>>(FILTER_KEY);
     this.filter = sanitizeFilter({ ...DEFAULT_FILTER, ...(persistedFilter ?? {}) });
     this.viewMode = sanitizeViewMode(workspaceState.get<unknown>(VIEW_MODE_KEY));
+    const persistedCounts = workspaceState.get<unknown>(LINE_COUNTS_KEY);
+    this.showLineCounts =
+      typeof persistedCounts === 'boolean' ? persistedCounts : DEFAULT_SHOW_LINE_COUNTS;
     // Keep the list live: a save inside the target repo means the working
     // tree changed, so the diff-vs-target list is stale.
     this.saveSub = vscode.workspace.onDidSaveTextDocument((doc) => {
@@ -184,6 +223,7 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
     this._onDidChangeTarget.dispose();
     this._onDidChangeGitState.dispose();
     this._onDidChangeViewMode.dispose();
+    this._onDidChangeShowLineCounts.dispose();
   }
 
   /**
@@ -328,6 +368,26 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
     this.post({ type: 'viewMode', viewMode: next });
   }
 
+  getShowLineCounts(): boolean {
+    return this.showLineCounts;
+  }
+
+  /**
+   * Show or hide the +added −deleted line counts (per file, per folder, and
+   * the total). Persisted per workspace. A refresh collects counts only while
+   * they are shown, so showing them re-lists the files when the list has none.
+   */
+  async setShowLineCounts(show: boolean): Promise<void> {
+    if (show === this.showLineCounts) return;
+    this.showLineCounts = show;
+    await this.workspaceState.update(LINE_COUNTS_KEY, show);
+    this._onDidChangeShowLineCounts.fire(show);
+    this.post({ type: 'lineCounts', show });
+    if (show && !this.listWithCounts && this.target) {
+      await this.refresh();
+    }
+  }
+
   /**
    * Record the file the active gitdiff diff is showing. Pass `undefined` to
    * clear. The highlight is only applied when the diff's repo matches the
@@ -392,6 +452,8 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
       return;
     }
     const { ref, repoRoot, display } = this.target;
+    const withCounts = this.showLineCounts;
+    this.listWithCounts = withCounts;
     // Only blank the list into a "Loading…" state when there is nothing to
     // show yet (first load / target change). Re-refreshes — especially the
     // automatic ones on save and git activity — keep the previous rows on
@@ -409,10 +471,12 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
       });
     }
     try {
-      const [tracked, untracked, worktrees] = await Promise.all([
+      const [tracked, untracked, worktrees, numstat] = await Promise.all([
         this.git.listChangedPaths(repoRoot, ref),
         this.git.listUntrackedPaths(repoRoot),
         this.git.listWorktrees(repoRoot).catch(() => []),
+        // Counts are an extra: a failure leaves them blank, not the list.
+        withCounts ? this.git.diffNumstat(repoRoot, ref).catch(() => undefined) : undefined,
       ]);
       if (token !== this.listSeq) return;
       const exclude = computeWorktreeExclusion(repoRoot, worktrees);
@@ -433,10 +497,31 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
         out.push({ relPath: rel, absPath: abs, status: '?' });
       }
       out.sort(byRelPath);
+      if (withCounts) {
+        const byPath = new Map((numstat ?? []).map((n) => [n.relPath, n.counts]));
+        for (const f of out) f.counts = byPath.get(f.relPath);
+        // git diff does not see untracked files: count their lines here.
+        const untrackedFiles = out.filter((f) => f.status === '?');
+        await mapPool(
+          untrackedFiles,
+          CONTENT_SCAN_CONCURRENCY,
+          async (f) => {
+            f.counts = await countFileLines(f.absPath, this.untrackedCounts);
+          },
+          () => token !== this.listSeq,
+        );
+        if (token !== this.listSeq) return;
+        const live = new Set(untrackedFiles.map((f) => f.absPath));
+        for (const p of this.untrackedCounts.keys()) {
+          if (!live.has(p)) this.untrackedCounts.delete(p);
+        }
+      }
       this.files = out;
       await this.applyFilter();
     } catch (err) {
       if (token !== this.listSeq) return;
+      // The list on screen may lack counts; let showing them rebuild it.
+      this.listWithCounts = false;
       if (options.quiet && this.files.length > 0) {
         // Auto-refresh hit a transient repo state (mid-rebase, lock churn):
         // keep the last good list on screen and let the next event retry.
@@ -464,7 +549,12 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
     const m = msg as { type?: string; filter?: Partial<FilterState>; relPath?: string };
     switch (m.type) {
       case 'ready':
-        this.post({ type: 'init', filter: this.filter, viewMode: this.viewMode });
+        this.post({
+          type: 'init',
+          filter: this.filter,
+          viewMode: this.viewMode,
+          showLineCounts: this.showLineCounts,
+        });
         if (this.target) {
           await this.refresh();
         } else {
@@ -526,7 +616,7 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
     if (token !== this.filterSeq) return;
     this.post({
       type: 'files',
-      files: result.files.map((f) => ({ relPath: f.relPath, status: f.status })),
+      files: result.files.map(toWebviewFile),
       hasTarget: !!this.target,
       targetLabel: this.target?.display ?? '',
       ...(result.error ? { searchError: result.error } : {}),
@@ -577,6 +667,67 @@ function sanitizeFilter(f: FilterState): FilterState {
 /** workspaceState is on-disk JSON — anything but the two known modes falls back to the default. */
 function sanitizeViewMode(v: unknown): ViewMode {
   return v === 'list' || v === 'tree' ? v : DEFAULT_VIEW_MODE;
+}
+
+function toWebviewFile(f: ChangedFile): WebviewFile {
+  return { relPath: f.relPath, status: f.status, ...(f.counts ? { counts: f.counts } : {}) };
+}
+
+export interface CachedLineCounts {
+  size: number;
+  mtimeMs: number;
+  counts: LineCounts;
+}
+
+/**
+ * Count the lines of a file the way `git diff --numstat` counts a new file.
+ * Each newline ends one line; a last line without a newline also counts.
+ * A file with a NUL in its first 8 KB is `'binary'`, as in git. Returns
+ * undefined for anything that is not a regular file, is larger than
+ * MAX_COUNT_FILE_BYTES, or cannot be read. With `cache`, the function reads
+ * a file again only after its size or mtime changes.
+ */
+export async function countFileLines(
+  absPath: string,
+  cache?: Map<string, CachedLineCounts>,
+): Promise<LineCounts | undefined> {
+  try {
+    // lstat: an untracked symlink is a link, not its target's content.
+    const st = await fs.promises.lstat(absPath);
+    if (!st.isFile() || st.size > MAX_COUNT_FILE_BYTES) return undefined;
+    const hit = cache?.get(absPath);
+    if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.counts;
+    const buf = await fs.promises.readFile(absPath);
+    let counts: LineCounts = 'binary';
+    if (!hasNulInSniff(buf)) {
+      let lines = 0;
+      for (let at = buf.indexOf(10); at !== -1; at = buf.indexOf(10, at + 1)) lines++;
+      if (buf.length > 0 && buf[buf.length - 1] !== 10) lines++;
+      counts = { added: lines, deleted: 0 };
+    }
+    cache?.set(absPath, { size: st.size, mtimeMs: st.mtimeMs, counts });
+    return counts;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Run `fn` over `items`, at most `limit` at a time, stopping early once `isCancelled()`. */
+async function mapPool<T>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<void>,
+  isCancelled: () => boolean,
+): Promise<void> {
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length && !isCancelled()) {
+      await fn(items[next++]);
+    }
+  };
+  const workers: Promise<void>[] = [];
+  for (let i = 0; i < Math.min(limit, items.length); i++) workers.push(worker());
+  await Promise.all(workers);
 }
 
 function filterEquals(a: FilterState, b: FilterState): boolean {
@@ -636,21 +787,16 @@ export async function filterFiles(
   const regex = compiled.regex;
   const isCancelled = options.isCancelled ?? (() => false);
   const matched: ChangedFile[] = [];
-  let nextIndex = 0;
-
-  // Bounded-concurrency worker pool. Each worker grabs the next index, does
-  // its readFile/test, and yields cancellation checkpoints between candidates
-  // so a superseded scan stops quickly instead of running to completion.
-  async function worker(): Promise<void> {
-    while (true) {
-      if (isCancelled()) return;
-      const i = nextIndex++;
-      if (i >= pathOk.length) return;
-      const f = pathOk[i];
-      if (f.status === 'D') continue;
+  // Each file yields cancellation checkpoints between its awaits, so a
+  // superseded scan stops quickly instead of running to completion.
+  await mapPool(
+    pathOk,
+    CONTENT_SCAN_CONCURRENCY,
+    async (f) => {
+      if (f.status === 'D') return;
       try {
         const stat = await fs.promises.stat(f.absPath);
-        if (!stat.isFile() || stat.size > MAX_SEARCH_FILE_BYTES) continue;
+        if (!stat.isFile() || stat.size > MAX_SEARCH_FILE_BYTES) return;
         if (isCancelled()) return;
         const content = await fs.promises.readFile(f.absPath, 'utf8');
         if (isCancelled()) return;
@@ -658,13 +804,9 @@ export async function filterFiles(
       } catch {
         // Permission denied, symlink to non-existent target, etc.
       }
-    }
-  }
-
-  const workers: Promise<void>[] = [];
-  const n = Math.min(CONTENT_SCAN_CONCURRENCY, pathOk.length);
-  for (let i = 0; i < n; i++) workers.push(worker());
-  await Promise.all(workers);
+    },
+    isCancelled,
+  );
   matched.sort(byRelPath);
   return { files: matched };
 }
@@ -818,6 +960,29 @@ body {
   text-overflow: ellipsis;
 }
 .target-repo { opacity: 0.75; }
+/* Line counts: the total under the target bar, and +added -deleted at the
+   right end of every file and folder row. */
+.summary {
+  font-size: 11px;
+  opacity: 0.8;
+  margin: 0 2px 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.loc {
+  flex: 0 0 auto;
+  margin-left: auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  gap: 4px;
+}
+.loc-add { color: var(--vscode-gitDecoration-addedResourceForeground); }
+.loc-del { color: var(--vscode-gitDecoration-deletedResourceForeground); }
+.loc-bin { opacity: 0.6; }
+.dir-row .loc { opacity: 0.75; }
+.loc ~ .revert-btn { margin-left: 0; }
 .set-target-btn, .clear-target-btn {
   appearance: none;
   background: var(--vscode-button-background);
@@ -955,6 +1120,7 @@ body {
   </div>
 </div>
 <div id="target-bar" class="target-bar"></div>
+<div id="summary" class="summary" style="display:none"></div>
 <div id="search-error" class="search-error" style="display:none"></div>
 <div id="no-target" class="no-target" style="display:none">
   <div>No comparison target selected.</div>
@@ -979,6 +1145,9 @@ body {
   // re-show before init lands doesn't flash the other layout; the
   // extension's init / viewMode messages are authoritative.
   let viewMode = persisted.viewMode === 'list' ? 'list' : 'tree';
+  // Whether to show +added -deleted line counts. Same seeding as viewMode;
+  // on by default.
+  let showLineCounts = persisted.showLineCounts !== false;
   // Folder rows the user collapsed, keyed by the path the row represents (a
   // compacted a/b/c row is keyed by its full path). Kept across list
   // rebuilds and, via setState, across hide/show.
@@ -990,7 +1159,12 @@ body {
   const INDENT = 10;
 
   function saveState() {
-    vscode.setState({ filter: readFilter(), viewMode: viewMode, collapsed: [...collapsed] });
+    vscode.setState({
+      filter: readFilter(),
+      viewMode: viewMode,
+      showLineCounts: showLineCounts,
+      collapsed: [...collapsed],
+    });
   }
 
   function readFilter() {
@@ -1175,6 +1349,58 @@ body {
   });
 
   function statusClass(s) { return s === '?' ? 'Q' : s; }
+  // A file's counts: { added, deleted }, 'binary', or null when it has none.
+  function countsOf(f) {
+    const c = f.counts;
+    if (c === 'binary') return c;
+    return c && typeof c.added === 'number' && typeof c.deleted === 'number' ? c : null;
+  }
+  // Running +added -deleted total; 'any' stays false until a file has counts.
+  function newTotal() { return { added: 0, deleted: 0, any: false }; }
+  function addTo(total, f) {
+    const c = countsOf(f);
+    if (!c || c === 'binary') return;
+    total.added += c.added;
+    total.deleted += c.deleted;
+    total.any = true;
+  }
+  function fmtCount(n) { return n.toLocaleString('en-US'); }
+  // The +added -deleted span for a row, or 'binary' for a binary file.
+  function makeLoc(c) {
+    const el = document.createElement('span');
+    el.className = 'loc';
+    if (c === 'binary') {
+      const b = document.createElement('span');
+      b.className = 'loc-bin';
+      b.textContent = 'binary';
+      el.appendChild(b);
+      el.title = 'Binary file';
+      return el;
+    }
+    const a = document.createElement('span');
+    a.className = 'loc-add';
+    a.textContent = '+' + fmtCount(c.added);
+    const d = document.createElement('span');
+    d.className = 'loc-del';
+    d.textContent = '\u2212' + fmtCount(c.deleted);
+    el.appendChild(a);
+    el.appendChild(d);
+    el.title = fmtCount(c.added) + ' added, ' + fmtCount(c.deleted) + ' deleted';
+    return el;
+  }
+  function renderSummary(files, visible) {
+    const el = $('summary');
+    el.textContent = '';
+    const total = newTotal();
+    if (visible && showLineCounts) for (const f of files) addTo(total, f);
+    if (!total.any) {
+      el.style.display = 'none';
+      return;
+    }
+    el.textContent = files.length + (files.length === 1 ? ' file ' : ' files ');
+    el.appendChild(makeLoc(total));
+    el.style.display = '';
+  }
   function basename(p) {
     const i = p.lastIndexOf('/');
     return i === -1 ? p : p.slice(i + 1);
@@ -1259,6 +1485,8 @@ body {
       ? 'Search: ' + payload.searchError
       : '';
 
+    renderSummary(files, hasTarget && !loading);
+
     const list = $('files-list');
     list.innerHTML = '';
     if (!hasTarget || loading) {
@@ -1282,10 +1510,10 @@ body {
   }
 
   // Nest the flat list under its directories. Each node: { name, path,
-  // dirs: Map<name, node>, files: [] }. Paths are git's forward-slash relPaths
-  // regardless of platform.
+  // dirs: Map<name, node>, files: [] (direct), total (of all files below) }.
+  // Paths are git's forward-slash relPaths regardless of platform.
   function buildTree(files) {
-    const root = { name: '', path: '', dirs: new Map(), files: [] };
+    const root = { name: '', path: '', dirs: new Map(), files: [], total: newTotal() };
     for (const f of files) {
       const parts = f.relPath.split('/');
       let node = root;
@@ -1297,10 +1525,12 @@ body {
             path: node.path ? node.path + '/' + parts[i] : parts[i],
             dirs: new Map(),
             files: [],
+            total: newTotal(),
           };
           node.dirs.set(parts[i], child);
         }
         node = child;
+        addTo(node.total, f);
       }
       node.files.push(f);
     }
@@ -1329,7 +1559,7 @@ body {
         chain.push(d.path);
       }
       const expanded = !chain.some((p) => collapsed.has(p));
-      frag.appendChild(makeDirRow(d.path, label, depth, expanded, chain));
+      frag.appendChild(makeDirRow(d.path, label, depth, expanded, chain, d.total));
       if (expanded) appendTreeRows(frag, d, depth + 1, payload);
     }
     const files = node.files
@@ -1341,7 +1571,7 @@ body {
     li.setAttribute('data-depth', String(depth));
     li.style.paddingLeft = 4 + depth * INDENT + 'px';
   }
-  function makeDirRow(dirPath, label, depth, expanded, chain) {
+  function makeDirRow(dirPath, label, depth, expanded, chain, total) {
     const li = document.createElement('li');
     li.className = 'dir-row';
     li.title = dirPath;
@@ -1359,6 +1589,7 @@ body {
     nm.textContent = label;
     li.appendChild(tw);
     li.appendChild(nm);
+    if (showLineCounts && total.any) li.appendChild(makeLoc(total));
     return li;
   }
   // depth >= 0: a tree row (indented, twistie spacer, no dir suffix).
@@ -1399,6 +1630,8 @@ body {
       dr.textContent = dirname(f.relPath);
       if (dr.textContent) li.appendChild(dr);
     }
+    const c = showLineCounts ? countsOf(f) : null;
+    if (c) li.appendChild(makeLoc(c));
     li.appendChild(rb);
     return li;
   }
@@ -1409,10 +1642,15 @@ body {
     if (m.type === 'init') {
       if (m.filter) writeFilter(m.filter);
       if (m.viewMode === 'tree' || m.viewMode === 'list') viewMode = m.viewMode;
+      if (typeof m.showLineCounts === 'boolean') showLineCounts = m.showLineCounts;
       saveState();
     } else if (m.type === 'viewMode') {
       if (m.viewMode !== 'tree' && m.viewMode !== 'list') return;
       viewMode = m.viewMode;
+      saveState();
+      rerender();
+    } else if (m.type === 'lineCounts') {
+      showLineCounts = !!m.show;
       saveState();
       rerender();
     } else if (m.type === 'files') {

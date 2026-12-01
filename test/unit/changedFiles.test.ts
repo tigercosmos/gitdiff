@@ -16,7 +16,11 @@ Module._resolveFilename = function (request: string, ...rest: unknown[]) {
 };
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { filterFiles, computeWorktreeExclusion } = require('../../src/changedFilesProvider');
+const {
+  filterFiles,
+  computeWorktreeExclusion,
+  countFileLines,
+} = require('../../src/changedFilesProvider');
 
 type ChangedFile = {
   relPath: string;
@@ -307,5 +311,57 @@ describe('computeWorktreeExclusion', () => {
     } finally {
       fs.rmSync(other, { recursive: true, force: true });
     }
+  });
+});
+
+describe('countFileLines', () => {
+  let dir: string;
+  before(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitdiff-count-'));
+  });
+  after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  function write(name: string, content: string | Buffer): string {
+    const p = path.join(dir, name);
+    fs.writeFileSync(p, content);
+    return p;
+  }
+
+  it('counts one line per newline', async () => {
+    assert.deepStrictEqual(await countFileLines(write('a.txt', 'a\nb\nc\n')), { added: 3, deleted: 0 });
+  });
+
+  it('counts a last line without a trailing newline, as git does', async () => {
+    assert.deepStrictEqual(await countFileLines(write('b.txt', 'a\nb')), { added: 2, deleted: 0 });
+  });
+
+  it('counts CRLF lines once each', async () => {
+    assert.deepStrictEqual(await countFileLines(write('crlf.txt', 'a\r\nb\r\n')), { added: 2, deleted: 0 });
+  });
+
+  it('reports an empty file as zero lines', async () => {
+    assert.deepStrictEqual(await countFileLines(write('empty.txt', '')), { added: 0, deleted: 0 });
+  });
+
+  it('reports a file with a NUL byte as binary', async () => {
+    assert.deepStrictEqual(await countFileLines(write('x.bin', Buffer.from([65, 0, 10]))), 'binary');
+  });
+
+  it('reuses a cached count while size and mtime are unchanged, and re-reads after a change', async () => {
+    const p = write('cached.txt', 'a\nb\n');
+    const cache = new Map();
+    assert.deepStrictEqual(await countFileLines(p, cache), { added: 2, deleted: 0 });
+    // Plant a different count for the same size and mtime: a hit returns it unread.
+    const entry = cache.get(p);
+    cache.set(p, { ...entry, counts: { added: 99, deleted: 0 } });
+    assert.deepStrictEqual(await countFileLines(p, cache), { added: 99, deleted: 0 });
+    fs.writeFileSync(p, 'a\nb\nc\n');
+    assert.deepStrictEqual(await countFileLines(p, cache), { added: 3, deleted: 0 });
+  });
+
+  it('returns undefined for a directory or a missing file', async () => {
+    assert.strictEqual(await countFileLines(dir), undefined);
+    assert.strictEqual(await countFileLines(path.join(dir, 'nope.txt')), undefined);
   });
 });

@@ -20,6 +20,7 @@ const {
   GitService,
   parseBlameLinePorcelain,
   parseNameStatusZ,
+  parseNumstatZ,
   unquoteGitPath,
 } = require('../../src/gitService');
 
@@ -384,6 +385,47 @@ describe('GitService', function () {
     assert.strictEqual(byPath.get('added.txt'), 'A');
     assert.strictEqual(byPath.get('remove.txt'), 'D');
     assert.ok(!byPath.has('kept.txt'));
+  });
+
+  it('diffNumstat counts added and deleted lines per file vs a ref, binary files as binary', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'modify.txt'), 'a\nb\nc\n');
+    fs.writeFileSync(path.join(wt, 'remove.txt'), 'x\ny\n');
+    fs.writeFileSync(path.join(wt, 'blob.bin'), Buffer.from([0, 1, 2]));
+    commit(wt, 'baseline');
+    fs.writeFileSync(path.join(wt, 'modify.txt'), 'a\nB\nc\nd\n');
+    fs.unlinkSync(path.join(wt, 'remove.txt'));
+    fs.writeFileSync(path.join(wt, 'blob.bin'), Buffer.from([0, 9, 9]));
+
+    const stats = await svc.diffNumstat(wt, 'HEAD');
+    const byPath = new Map<string, unknown>(
+      stats.map((n: { relPath: string }) => [n.relPath, n]),
+    );
+    assert.deepStrictEqual(byPath.get('modify.txt'), {
+      relPath: 'modify.txt',
+      counts: { added: 2, deleted: 1 },
+    });
+    assert.deepStrictEqual(byPath.get('remove.txt'), {
+      relPath: 'remove.txt',
+      counts: { added: 0, deleted: 2 },
+    });
+    assert.deepStrictEqual(byPath.get('blob.bin'), { relPath: 'blob.bin', counts: 'binary' });
+  });
+
+  it('diffNumstat keys a staged rename by its new path, like listChangedPaths', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'old.txt'), 'one\ntwo\nthree\nfour\n');
+    commit(wt, 'baseline');
+    git(wt, ['mv', 'old.txt', 'new.txt']);
+    fs.appendFileSync(path.join(wt, 'new.txt'), 'five\n');
+
+    const stats = await svc.diffNumstat(wt, 'HEAD');
+    const changes = await svc.listChangedPaths(wt, 'HEAD');
+    assert.deepStrictEqual(
+      changes.map((c: { relPath: string; status: string }) => [c.relPath, c.status]),
+      [['new.txt', 'R']],
+    );
+    assert.deepStrictEqual(stats, [{ relPath: 'new.txt', counts: { added: 1, deleted: 0 } }]);
   });
 
   it('revertFileToRef restores a modified file to its content at the ref', async () => {
@@ -892,5 +934,45 @@ describe('GitService.remoteHead', function () {
   it('names the branch origin/HEAD points at', async () => {
     git(root, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk']);
     assert.strictEqual(await svc.remoteHead(root), 'origin/trunk');
+  });
+});
+
+describe('parseNumstatZ', () => {
+  it('returns [] for empty input', () => {
+    assert.deepStrictEqual(parseNumstatZ(''), []);
+  });
+
+  it('parses plain entries', () => {
+    assert.deepStrictEqual(parseNumstatZ('3\t1\ta.txt\x000\t7\tdir/b.txt\x00'), [
+      { relPath: 'a.txt', counts: { added: 3, deleted: 1 } },
+      { relPath: 'dir/b.txt', counts: { added: 0, deleted: 7 } },
+    ]);
+  });
+
+  it('reports a binary entry as binary', () => {
+    assert.deepStrictEqual(parseNumstatZ('-\t-\timg.png\x00'), [
+      { relPath: 'img.png', counts: 'binary' },
+    ]);
+  });
+
+  it('keeps the new path of a rename and carries on with the next entry', () => {
+    // A rename leaves the path field empty, then NUL<old>NUL<new>NUL.
+    const input = '2\t0\t\x00old/p.ts\x00new/p.ts\x005\t5\tz.ts\x00';
+    assert.deepStrictEqual(parseNumstatZ(input), [
+      { relPath: 'new/p.ts', counts: { added: 2, deleted: 0 } },
+      { relPath: 'z.ts', counts: { added: 5, deleted: 5 } },
+    ]);
+  });
+
+  it('keeps tabs and newlines inside a path (no quoting under -z)', () => {
+    assert.deepStrictEqual(parseNumstatZ('1\t1\tweird\tna\nme.txt\x00'), [
+      { relPath: 'weird\tna\nme.txt', counts: { added: 1, deleted: 1 } },
+    ]);
+  });
+
+  it('handles input without a trailing NUL', () => {
+    assert.deepStrictEqual(parseNumstatZ('1\t2\ta.txt'), [
+      { relPath: 'a.txt', counts: { added: 1, deleted: 2 } },
+    ]);
   });
 });
