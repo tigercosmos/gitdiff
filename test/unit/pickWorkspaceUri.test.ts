@@ -1,4 +1,7 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 
 // `extension.ts` imports `vscode` at module load time. Stub it before
 // requiring the module — same pattern as the other unit tests.
@@ -76,5 +79,25 @@ describe('pickAnyWorkspaceFileUri', () => {
   it('returns undefined when nothing is open', () => {
     setState({});
     assert.strictEqual(pickAnyWorkspaceFileUri(), undefined);
+  });
+});
+
+describe('workspaceAlias', () => {
+  const { workspaceAlias } = require('../../src/changedFilesProvider');
+
+  it('prefers the matching workspace path and leaves physical roots alone', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitdiff-workspace-'));
+    const root = path.join(fs.realpathSync.native(dir), 'repo');
+    const alias = path.join(dir, 'workspace');
+    try {
+      fs.mkdirSync(root);
+      fs.symlinkSync(root, alias, 'junction');
+      setState({ folders: [path.join(dir, 'missing'), alias, root] });
+      assert.strictEqual(workspaceAlias(root), alias);
+      assert.strictEqual(workspaceAlias(root, stub.Uri.file(root)), undefined);
+    } finally {
+      stub.workspace.workspaceFolders = undefined;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -7,7 +7,7 @@ import { DiffOpener } from './diffOpener';
 import { multiDiffAvailable, planAllChanges, ChangeEntry } from './allChanges';
 import { RefPicker } from './refPicker';
 import { decodeGitdiffUri, encodeGitdiffUri } from './util/uri';
-import { ChangedFilesProvider, ChangedFile, VIEW_ID, filterFiles } from './changedFilesProvider';
+import { ChangedFilesProvider, ChangedFile, VIEW_ID, filterFiles, workspaceAlias } from './changedFilesProvider';
 import { BlameHoverProvider } from './blameHoverProvider';
 import { CurrentLineBlameController } from './currentLineBlame';
 import { OPEN_COMMIT_DIFF_COMMAND } from './blameFormat';
@@ -240,14 +240,15 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
         );
       }
       if (supported.length === 0) return;
+      const displayRoot = workspaceAlias(repoRoot) ?? repoRoot;
       const resources = supported.map((entry) => {
-        const right = vscode.Uri.file(entry.absPath);
+        const right = vscode.Uri.file(path.join(displayRoot, path.relative(repoRoot, entry.absPath)));
         return [
           right,
           entry.left
             ? encodeGitdiffUri({
                 ...entry.left,
-                displayPath: vscode.Uri.file(path.join(repoRoot, entry.left.relPath)).path,
+                displayPath: vscode.Uri.file(path.join(displayRoot, entry.left.relPath)).path,
               })
             : undefined,
           entry.hasRight ? right : undefined,

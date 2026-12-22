@@ -834,6 +834,18 @@ export function computeWorktreeExclusion(
   return prefixes;
 }
 
+// Keep editor URIs under the workspace path while Git uses the physical root.
+export function workspaceAlias(repoRoot: string, preferred?: vscode.Uri): string | undefined {
+  const active = preferred && vscode.workspace.getWorkspaceFolder(preferred);
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  for (const { uri } of active ? [active, ...folders] : folders) {
+    if (uri.scheme !== 'file') continue;
+    if (uri.fsPath === repoRoot) return undefined;
+    if (canonicalize(uri.fsPath) === repoRoot) return uri.fsPath;
+  }
+  return undefined;
+}
+
 function canonicalize(p: string): string {
   try {
     // .native (not plain realpathSync) so Windows 8.3 short names and
