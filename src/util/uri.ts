@@ -9,6 +9,11 @@ export interface GitdiffParts {
   /** Repo-relative POSIX path to the file. */
   relPath: string;
   /**
+   * Repo-relative path of the working-tree file this is compared with, when it
+   * differs from `relPath` because the file was renamed since `ref`.
+   */
+  workingPath?: string;
+  /**
    * Original branch name the user picked, if any. Refresh re-resolves this
    * to the current tip SHA, so a diff opened "vs main" keeps tracking main.
    * Absent for diffs opened against a specific commit (those stay pinned).
@@ -35,6 +40,7 @@ export function partsToPathAndQuery(parts: GitdiffParts): { path: string; query:
   params.set('ref', parts.ref);
   params.set('repo', parts.repoRoot);
   if (parts.displayPath !== undefined) params.set('rel', parts.relPath);
+  if (parts.workingPath !== undefined) params.set('work', parts.workingPath);
   if (parts.branch) params.set('branch', parts.branch);
   return { path, query: params.toString() };
 }
@@ -48,10 +54,12 @@ export function pathAndQueryToParts(path: string, query: string): GitdiffParts {
   }
   const branch = params.get('branch') ?? undefined;
   const rel = params.get('rel');
+  const workingPath = params.get('work');
   return {
     ref,
     repoRoot,
     relPath: rel ?? (path.startsWith('/') ? path.slice(1) : path),
+    ...(workingPath !== null ? { workingPath } : {}),
     ...(branch ? { branch } : {}),
     ...(rel !== null ? { displayPath: path } : {}),
   };

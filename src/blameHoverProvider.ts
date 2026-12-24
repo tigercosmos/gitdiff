@@ -9,13 +9,8 @@ import {
   OPEN_COMMIT_DIFF_COMMAND,
   renderBlameMarkdown,
 } from './blameFormat';
-import {
-  buildCommitUrl,
-  buildPrUrl,
-  detectPullRequest,
-  parseRemoteWebBase,
-  RemoteWeb,
-} from './util/gitRemote';
+import { RemoteWebCache } from './remoteWebCache';
+import { buildCommitUrl, buildPrUrl, detectPullRequest, RemoteWeb } from './util/gitRemote';
 
 // Re-exported for callers/tests that imported it from here historically.
 export { formatBlameDate } from './blameFormat';
@@ -75,16 +70,28 @@ export class BlameHoverProvider implements vscode.HoverProvider, vscode.Disposab
   // oldest insertion (Map preserves insertion order) once full.
   private static readonly MAX_CACHE = 256;
   private readonly cache = new Map<string, Promise<BlameInfo | undefined>>();
-  private readonly remoteCache = new Map<string, Promise<RemoteWeb | undefined>>();
+  private readonly remotes: RemoteWebCache;
+  private readonly closeSub: vscode.Disposable;
 
   constructor(
     private readonly git: GitService,
     private readonly tracker: ActiveDiffTracker,
-  ) {}
+  ) {
+    this.remotes = new RemoteWebCache(git);
+    // A reopened document restarts version numbering at 1, so its old entries
+    // could be served for different content.
+    this.closeSub = vscode.workspace.onDidCloseTextDocument((doc) => {
+      const part = `\0${doc.uri.toString()}\0`;
+      for (const key of [...this.cache.keys()]) {
+        if (key.includes(part)) this.cache.delete(key);
+      }
+    });
+  }
 
   dispose(): void {
+    this.closeSub.dispose();
     this.cache.clear();
-    this.remoteCache.clear();
+    this.remotes.clear();
   }
 
   /**
@@ -116,26 +123,11 @@ export class BlameHoverProvider implements vscode.HoverProvider, vscode.Disposab
       info,
       target.repoRoot,
       target.relPath,
-      (root) => this.remote(root),
+      (root) => this.remotes.get(root),
     );
     if (token.isCancellationRequested) return undefined;
 
     return new vscode.Hover(renderBlameMarkdown(info, links));
-  }
-
-  /** Cached parse of a repo's `origin` remote into a browsable web base. */
-  private remote(repoRoot: string): Promise<RemoteWeb | undefined> {
-    let cached = this.remoteCache.get(repoRoot);
-    if (!cached) {
-      // Remote URL is best-effort (links only); swallow any failure to
-      // undefined so a hover never breaks on a repo without a usable remote.
-      cached = Promise.resolve()
-        .then(() => this.git.remoteUrl(repoRoot))
-        .then((url) => (url ? parseRemoteWebBase(url) : undefined))
-        .catch(() => undefined);
-      this.remoteCache.set(repoRoot, cached);
-    }
-    return cached;
   }
 
   private targetForDocument(document: vscode.TextDocument): BlameTarget | undefined {
@@ -154,10 +146,10 @@ export class BlameHoverProvider implements vscode.HoverProvider, vscode.Disposab
     if (!active || active.right.toString() !== document.uri.toString()) return undefined;
 
     try {
-      const { repoRoot, relPath } = decodeGitdiffUri(active.left);
+      const { repoRoot, relPath, workingPath } = decodeGitdiffUri(active.left);
       return {
         repoRoot,
-        relPath,
+        relPath: workingPath ?? relPath,
         contents: document.getText(),
         version: document.version,
         uriKey: document.uri.toString(),

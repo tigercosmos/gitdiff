@@ -188,11 +188,37 @@ export function unquoteGitPath(raw: string): string {
  */
 function isSameFsEntry(a: string, b: string): boolean {
   try {
-    const sa = fs.lstatSync(a);
-    const sb = fs.lstatSync(b);
+    // bigint: Windows file IDs can exceed what a number holds exactly.
+    const sa = fs.lstatSync(a, { bigint: true });
+    const sb = fs.lstatSync(b, { bigint: true });
     return sa.dev === sb.dev && sa.ino === sb.ino;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Identifies the exact file at `abs`: the directory it is really in, its inode,
+ * size and mtime. Undefined when nothing is there.
+ */
+async function fileIdentity(abs: string): Promise<string | undefined> {
+  let st: fs.BigIntStats;
+  try {
+    st = await fs.promises.lstat(abs, { bigint: true });
+  } catch (err) {
+    if (isMissing(err)) return undefined;
+    throw err;
+  }
+  const dir = fs.realpathSync.native(path.dirname(abs));
+  return [dir, st.dev, st.ino, st.size, st.mtimeNs].join('\0');
+}
+
+async function lstatIfPresent(p: string): Promise<fs.Stats | undefined> {
+  try {
+    return await fs.promises.lstat(p);
+  } catch (err) {
+    if (isMissing(err)) return undefined;
+    throw err;
   }
 }
 
@@ -239,6 +265,30 @@ export function parseBlameLinePorcelain(text: string): BlameInfo | undefined {
   };
 }
 
+/** git's well-known empty-tree object; used as a side that has no content. */
+export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+
+function isMissing(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException).code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/** Nearest directory at or above `dir` that exists. */
+function nearestExistingDir(dir: string): string {
+  let cur = dir;
+  for (;;) {
+    try {
+      // A file here means that it took the name of a deleted directory.
+      if (fs.statSync(cur).isDirectory()) return cur;
+    } catch (err) {
+      if (!isMissing(err)) return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return cur;
+    cur = parent;
+  }
+}
+
 export class GitService {
   private gitPath(): string {
     const cfg = vscode.workspace.getConfiguration('gitdiff').get<string>('gitPath');
@@ -272,8 +322,9 @@ export class GitService {
       // it; climbing to the parent could resolve the *wrong* repo (a nested
       // worktree would resolve to its main repo), so leave `dir = absPath`
       // and let `git -C` surface the underlying error instead.
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        dir = path.dirname(absPath);
+      // A deleted file's directory may be gone too, so keep climbing.
+      if (isMissing(err)) {
+        dir = nearestExistingDir(path.dirname(absPath));
       }
     }
     const result = await execGit(this.gitPath(), ['-C', dir, 'rev-parse', '--show-toplevel'], dir);
@@ -311,9 +362,12 @@ export class GitService {
     const base = path.basename(absFilePath);
     let canonDir = dir;
     try {
-      canonDir = fs.realpathSync.native(dir);
+      // The directory may be gone (deleted file) or not exist yet (new one):
+      // canonicalize the part that is there.
+      const existing = nearestExistingDir(dir);
+      canonDir = path.join(fs.realpathSync.native(existing), path.relative(existing, dir));
     } catch {
-      // dir may not exist yet (new file); fall through with raw dir.
+      // Unreadable parent; fall through with raw dir.
     }
     return path.relative(repoRoot, path.join(canonDir, base)).split(path.sep).join('/');
   }
@@ -421,7 +475,8 @@ export class GitService {
       '-n',
       String(limit),
     ];
-    if (relPath) args.push('--', relPath);
+    // Literal, so a name like `a[1].ts` doesn't also match `a1.ts`.
+    if (relPath) args.push('--', `:(literal)${relPath}`);
     const r = await execGit(this.gitPath(), args, repoRoot);
     const text = r.stdout.toString('utf8');
     if (!text) return [];
@@ -588,13 +643,23 @@ export class GitService {
    * `ls-tree`'s matching is more literal, so without this the gate and the
    * action it guards could disagree about which file(s) are involved — a
    * destructive mismatch for revert. (`:(literal)` is a no-op for ordinary
-   * paths; the `--name-only` output is still the plain path, so the exact
-   * `entries.includes(relPath)` comparison below is unaffected.)
+   * paths; the output still holds the plain path, so comparing it exactly works.)
    */
   async pathExistsAtRef(repoRoot: string, sha: string, relPath: string): Promise<boolean> {
+    const entry = await this.treeEntry(repoRoot, sha, relPath);
+    // A directory at `ref` is not the file: `git show` would print a listing,
+    // and `git checkout` would restore everything below it.
+    return entry !== undefined && entry.type !== 'tree';
+  }
+
+  private async treeEntry(
+    repoRoot: string,
+    sha: string,
+    relPath: string,
+  ): Promise<{ mode: string; type: string; oid: string } | undefined> {
     const r = await execGit(
       this.gitPath(),
-      ['ls-tree', '--name-only', '-z', '--end-of-options', sha, '--', `:(literal)${relPath}`],
+      ['ls-tree', '-z', '--end-of-options', sha, '--', `:(literal)${relPath}`],
       repoRoot,
       { allowNonZero: true },
     );
@@ -604,11 +669,35 @@ export class GitService {
         `GitDiff: failed to read tree at ${sha.slice(0, 8)}: ${r.stderr.toString('utf8').trim()}`,
       );
     }
-    const text = r.stdout.toString('utf8');
-    if (!text) return false;
-    // ls-tree -z output is NUL-terminated; entries match `relPath` exactly.
-    const entries = text.split('\0').filter(Boolean);
-    return entries.includes(relPath);
+    // NUL-terminated `<mode> <type> <oid>\t<path>`; the path must match exactly.
+    for (const record of r.stdout.toString('utf8').split('\0')) {
+      const tab = record.indexOf('\t');
+      if (tab === -1 || record.slice(tab + 1) !== relPath) continue;
+      const [mode, type, oid] = record.slice(0, tab).split(' ');
+      return { mode, type, oid };
+    }
+    return undefined;
+  }
+
+  /** Index entries at `relPath` or below it: `<mode> <oid> <stage>` and path. */
+  private async indexEntries(
+    repoRoot: string,
+    relPath: string,
+  ): Promise<Array<{ mode: string; oid: string; stage: string; path: string }>> {
+    const r = await execGit(
+      this.gitPath(),
+      ['ls-files', '--stage', '-z', '--', `:(literal)${relPath}`],
+      repoRoot,
+    );
+    return r.stdout
+      .toString('utf8')
+      .split('\0')
+      .filter(Boolean)
+      .map((record) => {
+        const tab = record.indexOf('\t');
+        const [mode, oid, stage] = record.slice(0, tab).split(' ');
+        return { mode, oid, stage, path: record.slice(tab + 1) };
+      });
   }
 
   /**
@@ -721,6 +810,9 @@ export class GitService {
    * new one — otherwise the revert leaves the old path deleted. Pass it ONLY
    * for true renames: for a copy the old path is unrelated and may carry edits
    * the user did not ask to discard.
+   *
+   * Refuses, before touching anything, when the revert would destroy more than
+   * the one file it is about — see `assertRevertable`.
    */
   async revertFileToRef(
     repoRoot: string,
@@ -731,6 +823,19 @@ export class GitService {
     if (ref.startsWith('-')) {
       throw new Error(`GitDiff: refs cannot begin with '-' (got '${ref}').`);
     }
+    await this.assertRevertable(repoRoot, ref, relPath, renameFrom);
+    const abs = path.join(repoRoot, relPath);
+    const confirmed = await fileIdentity(abs);
+    // The deletions below come after git calls. If something else has replaced
+    // the file by then, leave the replacement alone.
+    const removeConfirmed = async (): Promise<void> => {
+      if (confirmed === undefined) return;
+      const now = await fileIdentity(abs);
+      if (now === undefined) return;
+      if (now !== confirmed) throw new Error('the file changed while it was being reverted.');
+      // Never recursive: this command is about one file.
+      await fs.promises.rm(abs, { force: true });
+    };
     // `:(literal)` pathspec magic: `--` only ends options, it does NOT disable
     // glob interpretation — a path containing `*`, `?`, or `[…]` would
     // otherwise match (and destructively revert/unstage) sibling files. The
@@ -756,11 +861,7 @@ export class GitService {
       // `foo.ts`) on a case-insensitive FS (default macOS/Windows) makes both
       // names the same inode, so deleting `relPath` would wipe the file the
       // checkout above just restored.
-      const newAbs = path.join(repoRoot, relPath);
-      const oldAbs = path.join(repoRoot, renameFrom);
-      if (!isSameFsEntry(newAbs, oldAbs)) {
-        await fs.promises.rm(newAbs, { recursive: true, force: true });
-      }
+      if (!isSameFsEntry(abs, path.join(repoRoot, renameFrom))) await removeConfirmed();
       return;
     }
     if (await this.pathExistsAtRef(repoRoot, ref, relPath)) {
@@ -782,10 +883,71 @@ export class GitService {
       ['rm', '-f', '--cached', '--ignore-unmatch', '--', literalPath],
       repoRoot,
     );
-    // `recursive` so a directory-shaped entry (an added gitlink/submodule or an
-    // untracked nested repo, which git reports as a single path) is removed
-    // rather than throwing EISDIR; `force` so a path already gone is a no-op.
-    await fs.promises.rm(path.join(repoRoot, relPath), { recursive: true, force: true });
+    await removeConfirmed();
+  }
+
+  /**
+   * Throw if reverting `relPath` would destroy something other than that file:
+   *  - A directory at either path, on disk or in the index. Git lists an
+   *    untracked nested repository as one row, and `git checkout` of a file
+   *    replaces a directory that has taken its name — either way a whole tree,
+   *    untracked work included, would go.
+   *  - A file or symbolic link that has taken the name of a parent directory:
+   *    the checkout would replace it with that directory.
+   *  - For a rename, something new at the old name, on disk or only staged. The
+   *    checkout would overwrite it, and it is not the file being reverted.
+   *  - A name with U+FFFD, which is what bytes that are not valid UTF-8 decode
+   *    to: the real file may be another one.
+   */
+  private async assertRevertable(
+    repoRoot: string,
+    ref: string,
+    relPath: string,
+    renameFrom: string | undefined,
+  ): Promise<void> {
+    const oldPath = renameFrom && renameFrom !== relPath ? renameFrom : undefined;
+    for (const p of oldPath === undefined ? [relPath] : [relPath, oldPath]) {
+      if (p.includes('\uFFFD')) {
+        throw new Error('its name may not be valid UTF-8. Revert it with git instead.');
+      }
+      for (let dir = path.posix.dirname(p); dir !== '.'; dir = path.posix.dirname(dir)) {
+        const st = await lstatIfPresent(path.join(repoRoot, dir));
+        if (st && !st.isDirectory()) {
+          throw new Error(
+            `"${dir}" is no longer a folder, and reverting could overwrite what is there now.`,
+          );
+        }
+      }
+      const target = await this.treeEntry(repoRoot, ref, p);
+      const staged = await this.indexEntries(repoRoot, p);
+      if (target?.type === 'commit' || staged.some((e) => e.path === p && e.mode === '160000')) {
+        throw new Error(
+          `"${p}" is a submodule. Use git: check out the commit you want inside it, then stage it.`,
+        );
+      }
+      const onDisk = await lstatIfPresent(path.join(repoRoot, p));
+      if (onDisk?.isDirectory()) {
+        throw new Error(
+          `"${p}" is a folder (possibly a nested repository), and reverting would delete everything in it.`,
+        );
+      }
+      if (staged.some((e) => e.path !== p)) {
+        throw new Error(`"${p}" is a folder with staged files, which reverting would discard.`);
+      }
+      if (p !== oldPath) continue;
+      // On a case-insensitive filesystem a case-only rename leaves one entry
+      // that answers to both names; that is the renamed file itself.
+      const newOnDisk = onDisk && !isSameFsEntry(path.join(repoRoot, p), path.join(repoRoot, relPath));
+      // Still staged as it is at the target: just a deletion not staged yet.
+      const newStaged = staged.some(
+        (e) => e.stage !== '0' || e.oid !== target?.oid || e.mode !== target.mode,
+      );
+      if (newOnDisk || newStaged) {
+        throw new Error(
+          `a different file now exists at its old name, "${p}"${newOnDisk ? '' : ' (staged)'}, and would be overwritten.`,
+        );
+      }
+    }
   }
 
   /**
@@ -798,6 +960,8 @@ export class GitService {
     // the open-a-diff hot path, and two sequential git spawns double its
     // latency. `show` gets allowNonZero because it legitimately fails when the
     // path is absent at the ref; `pathExistsAtRef` decides which case we're in.
+    // Without asking git: a SHA-256 repository has no object with this ID.
+    if (sha === EMPTY_TREE_SHA) return { exists: false, bytes: Buffer.alloc(0), kind: 'text' };
     const [exists, r] = await Promise.all([
       this.pathExistsAtRef(repoRoot, sha, relPath),
       execGit(

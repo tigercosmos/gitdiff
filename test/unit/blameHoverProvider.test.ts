@@ -461,3 +461,57 @@ describe('formatBlameDate', () => {
     assert.strictEqual(formatBlameDate(NaN, '+0800'), '');
   });
 });
+
+describe('BlameHoverProvider working side', () => {
+  const RIGHT = fileUri('/repo/new.ts');
+  const left = encodeGitdiffUri({
+    ref: 'a'.repeat(40),
+    repoRoot: '/repo',
+    relPath: 'old.ts',
+    workingPath: 'new.ts',
+  });
+  const tracker = { getActiveGitdiffPair: () => ({ left, right: RIGHT }) };
+
+  function fakeGit(paths: string[]) {
+    return {
+      remoteUrl: async () => undefined,
+      blameLineForContents: async (_root: string, relPath: string) => {
+        paths.push(relPath);
+        return { fullSha: 'b'.repeat(40), shortSha: 'bbbbbbbb', author: 'A', summary: 's' };
+      },
+    };
+  }
+
+  it('blames a renamed file under its current name', async () => {
+    const paths: string[] = [];
+    const provider = new BlameHoverProvider(fakeGit(paths), tracker);
+    await provider.provideHover(document(RIGHT, 'x'), { line: 0 }, token());
+    assert.deepStrictEqual(paths, ['new.ts']);
+    provider.dispose();
+  });
+
+  it('forgets a document when it closes, since a reopened one restarts at version 1', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const stub = require('./_vscode-stub-full');
+    const original = stub.workspace.onDidCloseTextDocument;
+    let close!: (doc: unknown) => void;
+    stub.workspace.onDidCloseTextDocument = (cb: (doc: unknown) => void) => {
+      close = cb;
+      return { dispose() {} };
+    };
+    try {
+      const paths: string[] = [];
+      const provider = new BlameHoverProvider(fakeGit(paths), tracker);
+      const hover = () => provider.provideHover(document(RIGHT, 'x'), { line: 0 }, token());
+      await hover();
+      await hover();
+      assert.strictEqual(paths.length, 1, 'cached while open');
+      close(document(RIGHT));
+      await hover();
+      assert.strictEqual(paths.length, 2, 'blamed again after reopening');
+      provider.dispose();
+    } finally {
+      stub.workspace.onDidCloseTextDocument = original;
+    }
+  });
+});

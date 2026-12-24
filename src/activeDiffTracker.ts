@@ -69,8 +69,8 @@ export class ActiveDiffTracker implements vscode.Disposable {
     const pair = this.getActiveGitdiffPair();
     if (!pair) return undefined;
     try {
-      const { repoRoot, relPath } = decodeGitdiffUri(pair.left);
-      return { repoRoot, relPath };
+      const { repoRoot, relPath, workingPath } = decodeGitdiffUri(pair.left);
+      return { repoRoot, relPath: workingPath ?? relPath };
     } catch {
       return undefined;
     }

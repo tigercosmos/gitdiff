@@ -652,3 +652,159 @@ describe('Auto-refresh — gitdir watcher (e2e)', function () {
     }
   });
 });
+
+describe('Changed Files — rows, refresh and revert (e2e)', function () {
+  this.timeout(30000);
+
+  function activeDiff(): vscode.TabInputTextDiff {
+    const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+    assert.ok(input instanceof vscode.TabInputTextDiff, 'expected an active diff tab');
+    return input;
+  }
+
+  afterEach(async () => {
+    await (await getApi()).changedFiles.clearTarget();
+    await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+  });
+
+  it('opens a renamed row against its old content and a deleted row against nothing', async () => {
+    const api = await getApi();
+    const root = makeRepo();
+    fs.writeFileSync(path.join(root, 'old.ts'), 'one\ntwo\nthree\nfour\n');
+    fs.mkdirSync(path.join(root, 'dir'));
+    fs.writeFileSync(path.join(root, 'dir', 'gone.ts'), 'goodbye\n');
+    commit(root, 'baseline');
+    git(root, ['mv', 'old.ts', 'new.ts']);
+    fs.rmSync(path.join(root, 'dir'), { recursive: true });
+    const ref = git(root, ['rev-parse', 'HEAD']).trim();
+    await api.changedFiles.setTarget({ ref, display: 'HEAD' }, realRepoPath(root));
+    const row = (p: string) => api.changedFiles.getAllFiles().find((f) => f.relPath === p);
+
+    await vscode.commands.executeCommand('gitdiff.changedFiles.openFile', row('new.ts'));
+    await settle();
+    const renamed = await vscode.workspace.openTextDocument(activeDiff().original);
+    assert.strictEqual(renamed.getText(), 'one\ntwo\nthree\nfour\n');
+
+    await vscode.commands.executeCommand('gitdiff.changedFiles.openFile', row('dir/gone.ts'));
+    await settle();
+    const deleted = activeDiff();
+    assert.strictEqual(
+      (await vscode.workspace.openTextDocument(deleted.original)).getText(),
+      'goodbye\n',
+    );
+    assert.strictEqual((await vscode.workspace.openTextDocument(deleted.modified)).getText(), '');
+  });
+
+  it('moves the sidebar along when a refreshed diff follows its branch', async () => {
+    const api = await getApi();
+    const root = makeRepo();
+    const file = path.join(root, 'a.ts');
+    fs.writeFileSync(file, 'v1\n');
+    commit(root, 'v1');
+    fs.writeFileSync(file, 'WT\n');
+    const ref = git(root, ['rev-parse', 'HEAD']).trim();
+    await api.changedFiles.setTarget({ ref, display: 'main', branch: 'main' }, realRepoPath(root));
+    await vscode.commands.executeCommand(
+      'gitdiff.changedFiles.openFile',
+      api.changedFiles.getAllFiles()[0],
+    );
+    await settle();
+
+    fs.writeFileSync(file, 'v2\n');
+    commit(root, 'v2');
+    fs.writeFileSync(file, 'WT2\n');
+    await vscode.commands.executeCommand('gitdiff.refresh');
+    await settle();
+
+    const tip = git(root, ['rev-parse', 'HEAD']).trim();
+    assert.strictEqual(new URLSearchParams(activeDiff().original.query).get('ref'), tip);
+    assert.strictEqual(api.changedFiles.getCurrentTarget()?.ref, tip);
+  });
+
+  it('refresh gives a recreated file its editable side back', async () => {
+    const api = await getApi();
+    const root = makeRepo();
+    const file = path.join(realRepoPath(root), 'a.ts');
+    fs.writeFileSync(file, 'v1\n');
+    commit(root, 'v1');
+    fs.unlinkSync(file);
+    const ref = git(root, ['rev-parse', 'HEAD']).trim();
+    await api.changedFiles.setTarget({ ref, display: ref.slice(0, 8) }, realRepoPath(root));
+    await vscode.commands.executeCommand(
+      'gitdiff.changedFiles.openFile',
+      api.changedFiles.getAllFiles()[0],
+    );
+    await settle();
+    assert.strictEqual(activeDiff().modified.scheme, 'gitdiff');
+
+    fs.writeFileSync(file, 'back\n');
+    await vscode.commands.executeCommand('gitdiff.refresh');
+    await settle();
+    assert.strictEqual(activeDiff().modified.toString(), vscode.Uri.file(file).toString());
+    assert.strictEqual(new URLSearchParams(activeDiff().original.query).get('ref'), ref);
+  });
+
+  it('stops a runaway search at once when it is cancelled', async () => {
+    const root = makeRepo();
+    const absPath = path.join(root, 'a.txt');
+    fs.writeFileSync(absPath, `${'a'.repeat(40)}!\n`);
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 300);
+    const started = Date.now();
+    const { error } = await filterFiles(
+      [{ relPath: 'a.txt', absPath, status: 'M' }],
+      {
+        search: '^(a+)+$',
+        include: '',
+        exclude: '',
+        matchCase: false,
+        matchWholeWord: false,
+        useRegex: true,
+      },
+      { signal: abort.signal },
+    );
+    assert.strictEqual(error, undefined, 'a cancelled search is not a failed one');
+    assert.ok(Date.now() - started < 1500, 'should not wait for the time limit');
+  });
+
+  it('revertFile ignores a row that is not in the current list', async () => {
+    const api = await getApi();
+    const roots = [makeRepo(), makeRepo()];
+    for (const root of roots) {
+      fs.writeFileSync(path.join(root, 'a.ts'), 'v1\n');
+      commit(root, 'v1');
+      fs.writeFileSync(path.join(root, 'a.ts'), 'local work\n');
+    }
+    const ref = git(roots[1], ['rev-parse', 'HEAD']).trim();
+    await api.changedFiles.setTarget({ ref, display: 'HEAD' }, realRepoPath(roots[1]));
+
+    for (const row of [
+      { relPath: 'a.ts', absPath: path.join(realRepoPath(roots[0]), 'a.ts'), status: 'M' },
+      { relPath: 'x/../a.ts', absPath: path.join(realRepoPath(roots[1]), 'a.ts'), status: 'A' },
+    ]) {
+      const prompts = await withWarningResponse('Revert', async () => {
+        await vscode.commands.executeCommand('gitdiff.changedFiles.revertFile', row);
+      });
+      assert.match(prompts.join(), /not in the Changed Files list/);
+    }
+    for (const root of roots) {
+      assert.strictEqual(fs.readFileSync(path.join(root, 'a.ts'), 'utf8'), 'local work\n');
+    }
+  });
+
+  it('gives up on a runaway search pattern with an error', async () => {
+    const root = makeRepo();
+    const absPath = path.join(root, 'a.txt');
+    fs.writeFileSync(absPath, `${'a'.repeat(40)}!\n`);
+    const { files, error } = await filterFiles([{ relPath: 'a.txt', absPath, status: 'M' }], {
+      search: '^(a+)+$',
+      include: '',
+      exclude: '',
+      matchCase: false,
+      matchWholeWord: false,
+      useRegex: true,
+    });
+    assert.match(error ?? '', /too long/);
+    assert.strictEqual(files.length, 1, 'path filters still apply');
+  });
+});

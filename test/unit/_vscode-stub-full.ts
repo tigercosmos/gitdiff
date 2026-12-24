@@ -32,6 +32,10 @@ export const workspace = {
   onDidSaveTextDocument(_cb: (doc: unknown) => void) {
     return { dispose() {} };
   },
+  onDidCloseTextDocument(_cb: (doc: unknown) => void) {
+    return { dispose() {} };
+  },
+  textDocuments: [] as Array<{ uri: Uri; isDirty: boolean }>,
   createFileSystemWatcher(_pattern: unknown) {
     const sub = () => ({ dispose() {} });
     return {

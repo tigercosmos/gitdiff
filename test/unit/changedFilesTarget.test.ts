@@ -1,4 +1,7 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 
 // `changedFilesProvider.ts` imports `vscode` at module load time. Stub it
 // before requiring the module — same pattern as the other unit tests.
@@ -346,5 +349,108 @@ describe('ChangedFilesProvider line counts', () => {
     await new Promise((r) => setImmediate(r));
     assert.strictEqual(posted.find((m) => m.type === 'init')?.showLineCounts, false);
     provider.dispose();
+  });
+});
+
+describe('ChangedFilesProvider files removed from the index but still on disk', () => {
+  it('lists them as modified, not as deleted or new', async () => {
+    const git = {
+      ...fakeGit,
+      listChangedPaths: async () => [
+        { relPath: 'recreated.ts', status: 'D' as const },
+        { relPath: 'new.ts', status: 'R' as const, origPath: 'old.ts' },
+        { relPath: 'gone.ts', status: 'D' as const },
+      ],
+      listUntrackedPaths: async () => ['recreated.ts', 'old.ts', 'extra.ts'],
+      diffNumstat: async () => [
+        { relPath: 'recreated.ts', counts: { added: 0, deleted: 9 } },
+        { relPath: 'gone.ts', counts: { added: 0, deleted: 4 } },
+      ],
+    };
+    const { provider } = setup(git);
+    await provider.setTarget(TARGET, '/repo');
+    assert.deepStrictEqual(
+      provider.getAllFiles().map((f: any) => [f.relPath, f.status, f.counts]),
+      [
+        ['extra.ts', '?', undefined],
+        ['gone.ts', 'D', { added: 0, deleted: 4 }],
+        ['new.ts', 'R', undefined],
+        ['old.ts', 'M', undefined],
+        ['recreated.ts', 'M', undefined],
+      ],
+    );
+    provider.dispose();
+  });
+});
+
+describe('ChangedFilesProvider ignored copy of a removed file', () => {
+  it('is listed as modified, but a case-only rename is left alone', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitdiff-ignored-'));
+    try {
+      for (const f of ['local.env', 'Foo.ts']) fs.writeFileSync(path.join(root, f), 'x\n');
+      const git = {
+        ...fakeGit,
+        listChangedPaths: async () => [
+          { relPath: 'local.env', status: 'D' as const },
+          { relPath: 'gone.ts', status: 'D' as const },
+          { relPath: 'Foo.ts', status: 'D' as const },
+          { relPath: 'foo.ts', status: 'A' as const },
+        ],
+        listUntrackedPaths: async () => [],
+        diffNumstat: async () => [],
+      };
+      const { provider } = setup(git);
+      await provider.setTarget(TARGET, root);
+      const status = Object.fromEntries(
+        provider.getAllFiles().map((f: any) => [f.relPath, f.status]),
+      );
+      assert.deepStrictEqual(status, { 'local.env': 'M', 'gone.ts': 'D', 'Foo.ts': 'D', 'foo.ts': 'A' });
+      provider.dispose();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('ChangedFilesProvider disposal', () => {
+  it('starts nothing when disposed while the target is being saved', async () => {
+    let calls = 0;
+    const git = {
+      ...fakeGit,
+      gitDir: async () => {
+        calls++;
+        return '/repo/.git';
+      },
+      listChangedPaths: async () => {
+        calls++;
+        return [];
+      },
+    };
+    const { provider } = setup(git);
+    const pending = provider.setTarget(TARGET, '/repo');
+    provider.dispose();
+    await pending;
+    assert.strictEqual(calls, 0);
+  });
+
+  it('does not install watchers once disposed', async () => {
+    let release!: (dir: string) => void;
+    const git = { ...fakeGit, gitDir: () => new Promise<string>((r) => (release = r)) };
+    const { provider } = setup(git);
+    await provider.setTarget(TARGET, '/repo');
+    const original = stub.workspace.createFileSystemWatcher;
+    let created = 0;
+    stub.workspace.createFileSystemWatcher = (...a: unknown[]) => {
+      created++;
+      return original(...a);
+    };
+    try {
+      provider.dispose();
+      release('/repo/.git');
+      await new Promise((r) => setImmediate(r));
+      assert.strictEqual(created, 0);
+    } finally {
+      stub.workspace.createFileSystemWatcher = original;
+    }
   });
 });

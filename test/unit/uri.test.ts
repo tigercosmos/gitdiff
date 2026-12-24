@@ -21,6 +21,7 @@ describe('gitdiff URI codec', () => {
       relPath: 'src/x.ts',
       displayPath: '/Users/me/proj/src/x.ts',
     },
+    { ref: 'main', repoRoot: '/Users/me/proj', relPath: 'old.ts', workingPath: 'a b/new.ts' },
   ];
 
   for (const c of cases) {
