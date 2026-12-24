@@ -19,6 +19,11 @@ export function canonicalize(p: string): string {
   }
 }
 
+/** Same path, however it is spelled: on Windows, `C:/repo` and `c:\repo` are. */
+export function samePath(a: string, b: string, p: path.PlatformPath = path): boolean {
+  return p.relative(a, b) === '';
+}
+
 /** True when `child` is `parent` or lies under it. */
 export function contains(parent: string, child: string, p: path.PlatformPath = path): boolean {
   const rel = p.relative(parent, child);

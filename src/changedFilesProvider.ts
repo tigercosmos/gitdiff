@@ -7,7 +7,7 @@ import { hasNulInSniff } from './util/encoding';
 import { compilePatterns } from './util/glob';
 import { compileSearch } from './util/search';
 import { RegexScanner } from './util/regexScan';
-import { canonicalize, contains } from './util/workspacePath';
+import { canonicalize, contains, samePath } from './util/workspacePath';
 import type { PickedRef } from './refPicker';
 
 export type ChangeStatus = 'M' | 'A' | 'D' | 'R' | 'C' | 'T' | 'U' | '?';
@@ -418,7 +418,7 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
 
   /** Active file's relPath only when it belongs to the current target's repo. */
   private effectiveActiveRelPath(): string | undefined {
-    return this.activeFile && this.activeFile.repoRoot === this.target?.repoRoot
+    return this.activeFile && this.target && samePath(this.activeFile.repoRoot, this.target.repoRoot)
       ? this.activeFile.relPath
       : undefined;
   }

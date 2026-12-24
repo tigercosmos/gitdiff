@@ -13,7 +13,7 @@ Module._resolveFilename = function (request: string, ...rest: unknown[]) {
 };
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { contains, remapPath } = require('../../src/util/workspacePath');
+const { contains, remapPath, samePath } = require('../../src/util/workspacePath');
 
 describe('remapPath', () => {
   it('matches git-style forward slashes and drive case on Windows', () => {
@@ -41,6 +41,13 @@ describe('remapPath', () => {
   it('returns undefined for a file no folder holds', () => {
     const mounts = [{ real: '/repo/pkg', shown: '/ws' }];
     assert.strictEqual(remapPath('/repo/pkg2/a.ts', mounts, path.posix), undefined);
+  });
+});
+
+describe('samePath', () => {
+  it('ignores separators and case on Windows only', () => {
+    assert.strictEqual(samePath('C:/work/repo', 'c:\\work\\Repo', path.win32), true);
+    assert.strictEqual(samePath('/work/repo', '/work/Repo', path.posix), false);
   });
 });
 

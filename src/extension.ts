@@ -8,7 +8,7 @@ import { DiffOpener } from './diffOpener';
 import { multiDiffAvailable, planAllChanges, ChangeEntry } from './allChanges';
 import { RefPicker, type PickedRef } from './refPicker';
 import { decodeGitdiffUri, encodeGitdiffUri } from './util/uri';
-import { workspaceUriMapper } from './util/workspacePath';
+import { samePath, workspaceUriMapper } from './util/workspacePath';
 import { ChangedFilesProvider, ChangedFile, VIEW_ID, filterFiles } from './changedFilesProvider';
 import { BlameHoverProvider } from './blameHoverProvider';
 import { CurrentLineBlameController } from './currentLineBlame';
@@ -641,6 +641,7 @@ async function refreshOrCloseUnsupported(
       // to the commit the diff was opened against.
       const opened = await reopen.opener.open(fileUri, picked);
       const { changedFiles } = reopen;
+      const sidebarRoot = changedFiles.getCurrentRepoRoot();
       if (
         opened !== undefined &&
         branchAdvanced &&
@@ -648,7 +649,8 @@ async function refreshOrCloseUnsupported(
         // Unless the sidebar has moved meanwhile, perhaps past this commit.
         changedFiles.getCurrentTarget()?.ref === sidebarBefore?.ref &&
         sidebarBefore?.ref !== effectiveSha &&
-        changedFiles.getCurrentRepoRoot() === parts.repoRoot
+        sidebarRoot !== undefined &&
+        samePath(sidebarRoot, parts.repoRoot)
       ) {
         await changedFiles.setTarget(picked, parts.repoRoot);
       }
