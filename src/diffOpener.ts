@@ -1,5 +1,6 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { workspaceAlias } from './changedFilesProvider';
 import { GitService } from './gitService';
 import { encodeGitdiffUri } from './util/uri';
 import type { PickedRef } from './refPicker';
@@ -33,7 +34,8 @@ export class DiffOpener {
       void vscode.window.showErrorMessage('GitDiff: Not a git repository.');
       return undefined;
     }
-    const relPath = relPathAtTarget ?? this.git.relPath(repoRoot, fileUri.fsPath);
+    const workingPath = this.git.relPath(repoRoot, fileUri.fsPath);
+    const relPath = relPathAtTarget ?? workingPath;
     const sha = picked.ref;
 
     const show = await this.git.showFileAtSha(repoRoot, sha, relPath);
@@ -49,17 +51,20 @@ export class DiffOpener {
       );
       return undefined;
     }
+    const alias = workspaceAlias(repoRoot, fileUri);
+    const right = alias ? vscode.Uri.file(path.join(alias, workingPath)) : fileUri;
     const left = encodeGitdiffUri({
       ref: sha,
       repoRoot,
       relPath,
+      ...(alias ? { displayPath: vscode.Uri.file(path.join(alias, relPath)).path } : {}),
       ...(picked.branch ? { branch: picked.branch } : {}),
     });
     const fileName = path.basename(fileUri.fsPath);
     const title = show.exists
       ? `${fileName} (vs ${picked.display})`
       : `${fileName} (new vs ${picked.display})`;
-    await vscode.commands.executeCommand('vscode.diff', left, fileUri, title, {
+    await vscode.commands.executeCommand('vscode.diff', left, right, title, {
       preview: false,
     });
     return repoRoot;
