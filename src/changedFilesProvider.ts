@@ -554,13 +554,8 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
           await this.git.listSkipWorktreePaths(repoRoot).catch(() => [] as string[]),
         );
         if (token !== this.listSeq) return;
-        out = out.flatMap((f): ChangedFile[] => {
-          if (!absent.has(f) || !skipped.has(f.relPath)) return [f];
-          if (f.status !== 'R' || !f.origPath) return [];
-          // Moved to where sparse checkout does not look: gone from the tree.
-          const relPath = f.origPath;
-          return [{ relPath, absPath: path.join(repoRoot, relPath), status: 'D' }];
-        });
+        // Keep a rename: it also says that the old name is gone from the tree.
+        out = out.filter((f) => f.status === 'R' || !absent.has(f) || !skipped.has(f.relPath));
       }
       out.sort(byRelPath);
       if (withCounts) {

@@ -689,7 +689,7 @@ describe('GitService', function () {
     git(wt, ['config', 'diff.renames', 'false']);
     git(wt, ['mv', '-f', 'Foo', 'foo']);
     fs.writeFileSync(path.join(wt, 'foo'), 'draft\n');
-    await assertRefuses(wt, /Revert "foo" first/, 'Foo');
+    await assertRefuses(wt, /Revert or move "foo" first/, 'Foo');
     assert.strictEqual(fs.readFileSync(path.join(wt, 'foo'), 'utf8'), 'draft\n');
 
     // In the order that the message asks for, both rows revert.
@@ -708,8 +708,20 @@ describe('GitService', function () {
     git(wt, ['rm', '-rq', 'Dir']);
     fs.mkdirSync(path.join(wt, 'Dir'), { recursive: true });
     fs.writeFileSync(path.join(wt, 'Dir', 'foo'), 'draft\n');
-    await assertRefuses(wt, /Revert "Dir\/foo" first/, 'Dir/Foo');
+    await assertRefuses(wt, /Revert or move "Dir\/foo" first/, 'Dir/Foo');
     assert.strictEqual(fs.readFileSync(path.join(wt, 'Dir', 'foo'), 'utf8'), 'draft\n');
+  });
+
+  it('revertFileToRef does not delete a file that is also tracked in another case', async function () {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'Foo'), 'orig\n');
+    if (!fs.existsSync(path.join(wt, 'foo'))) this.skip();
+    commit(wt, 'baseline');
+    const oid = execFileSync('git', ['rev-parse', 'HEAD:Foo'], { cwd: wt }).toString().trim();
+    git(wt, ['update-index', '--add', '--cacheinfo', `100644,${oid},foo`]);
+    fs.writeFileSync(path.join(wt, 'Foo'), 'draft\n');
+    await assertRefuses(wt, /same file on this disk/, 'foo');
+    assert.strictEqual(fs.readFileSync(path.join(wt, 'Foo'), 'utf8'), 'draft\n');
   });
 
   it('revertFileToRef knows a case-only rename by the rules of the disk', async function () {
@@ -1233,11 +1245,34 @@ describe('GitService.branchTip', function () {
     git(wt, ['branch', 'topic']);
     git(wt, ['tag', 'topic']);
     const names = (await svc.listBranchesLocal(wt)).map((b: { name: string }) => b.name);
-    assert.ok(names.includes('topic'), `got ${names}`);
+    assert.ok(names.includes('heads/topic'), `got ${names}`);
     assert.strictEqual(
       await svc.branchTip(wt, 'heads/topic'),
       await svc.branchTip(wt, 'topic'),
     );
+  });
+
+  it('tells a remote branch from a local one of the same name', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'a.txt'), '1\n');
+    commit(wt, 'one');
+    const one = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wt }).toString().trim();
+    git(wt, ['update-ref', 'refs/remotes/origin/topic', one]);
+    git(wt, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/topic']);
+    fs.writeFileSync(path.join(wt, 'a.txt'), '2\n');
+    commit(wt, 'two');
+    git(wt, ['branch', 'origin/topic']);
+    const remote = await svc.listBranchesRemote(wt);
+    assert.strictEqual(remote.length, 1, 'origin/HEAD is not a branch of its own');
+    assert.strictEqual(await svc.branchTip(wt, remote[0].name), one);
+  });
+
+  it('undefined for a full ref name, whatever branch looks like it', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'a.txt'), '1\n');
+    commit(wt, 'one');
+    git(wt, ['branch', 'refs/tags/v1']);
+    assert.strictEqual(await svc.branchTip(wt, 'refs/tags/v1'), undefined);
   });
 
   it('undefined for a SHA and for relative revisions', async () => {

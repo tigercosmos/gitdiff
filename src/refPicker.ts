@@ -55,10 +55,9 @@ export class RefPicker {
     });
     if (!picked?.ref) return undefined;
     try {
-      // Not verifyRef first: a tag of the same name would win.
-      const sha =
-        (await this.git.branchTip(repoRoot, picked.ref)) ??
-        (await this.git.verifyRef(repoRoot, picked.ref));
+      // Not verifyRef: it could find a tag of the same name.
+      const sha = await this.git.branchTip(repoRoot, picked.ref);
+      if (sha === undefined) throw new Error(`GitDiff: branch '${picked.ref}' no longer exists.`);
       return { ref: sha, display: picked.ref, branch: picked.ref };
     } catch (err) {
       void vscode.window.showErrorMessage(

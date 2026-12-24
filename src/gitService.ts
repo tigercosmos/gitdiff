@@ -468,6 +468,8 @@ export class GitService {
     const trimmed = name.trim();
     // Like git, take a full SHA for the commit even if a branch has that name.
     if (!trimmed || trimmed.startsWith('-') || FULL_SHA_RE.test(trimmed)) return undefined;
+    // A full name says itself what it is, for example a tag.
+    if (trimmed.startsWith('refs/')) return undefined;
     const refs = [`refs/heads/${trimmed}`, `refs/remotes/${trimmed}`];
     // git's own way to tell a branch from a tag: `heads/topic`.
     if (/^(heads|remotes)\//.test(trimmed)) refs.push(`refs/${trimmed}`);
@@ -502,36 +504,29 @@ export class GitService {
     return name || undefined;
   }
 
-  // `lstrip=2`, not `short`: that says `heads/topic` when a tag is named `topic`.
   async listBranchesLocal(repoRoot: string): Promise<BranchInfo[]> {
-    const r = await execGit(
-      this.gitPath(),
-      ['for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads'],
-      repoRoot,
-    );
-    return r.stdout
-      .toString('utf8')
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .map((name) => ({ name, remote: false }));
+    return this.listBranches(repoRoot, false);
   }
 
   async listBranchesRemote(repoRoot: string): Promise<BranchInfo[]> {
-    // `--exclude=refs/remotes/*/HEAD` requires git 2.40+; we filter in JS for
-    // portability with older system gits (macOS Apple Git 2.39, etc.).
+    return this.listBranches(repoRoot, true);
+  }
+
+  private async listBranches(repoRoot: string, remote: boolean): Promise<BranchInfo[]> {
+    // `short` is `heads/topic` or `remotes/origin/topic` when plain `topic`
+    // would name something else; `branchTip` understands both forms.
     const r = await execGit(
       this.gitPath(),
-      ['for-each-ref', '--format=%(refname:lstrip=2)', 'refs/remotes'],
+      ['for-each-ref', '--format=%(refname) %(refname:short)', remote ? 'refs/remotes' : 'refs/heads'],
       repoRoot,
     );
     return r.stdout
       .toString('utf8')
       .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .filter((name) => !/\/HEAD$/.test(name))
-      .map((name) => ({ name, remote: true }));
+      .map((line) => line.trim().split(' '))
+      // By full name: the short one of `refs/remotes/origin/HEAD` is `origin`.
+      .filter(([ref, name]) => name && !(remote && /\/HEAD$/.test(ref)))
+      .map(([, name]) => ({ name, remote }));
   }
 
   /**
@@ -909,7 +904,7 @@ export class GitService {
     renameFrom?: string,
     agreed?: string,
   ): Promise<void> {
-    const { plan, atTarget, identity, replaced } = await this.inspectRevert(repoRoot, ref, relPath, renameFrom);
+    const { atTarget, identity, own, plan, replaced } = await this.inspectRevert(repoRoot, ref, relPath, renameFrom);
     if (agreed !== undefined && plan.fingerprint !== agreed) {
       throw new Error('the file changed after you were asked. Check it and try again.');
     }
@@ -923,14 +918,17 @@ export class GitService {
     };
     const removeConfirmed = async (): Promise<void> => {
       if (identity === undefined || (await fileIdentity(abs)) === undefined) return;
-      await assertUnchanged();
-      // Never recursive: this command is about one file.
-      await fs.promises.rm(abs, { force: true });
+      try {
+        await assertUnchanged();
+        // Never recursive: this command is about one file.
+        await fs.promises.rm(abs, { force: true });
+      } catch (err) {
+        // Locked, read-only or replaced: put its index entry back too, which
+        // may be the only copy of a staged draft.
+        await this.restoreIndexEntries(repoRoot, own);
+        throw err;
+      }
     };
-    // Find out now, not after the index entry is gone, that it cannot be deleted.
-    if (!atTarget && !replaced && identity !== undefined) {
-      await fs.promises.access(path.dirname(abs), fs.constants.W_OK);
-    }
     // `:(literal)` pathspec magic: `--` only ends options, it does NOT disable
     // glob interpretation — a path containing `*`, `?`, or `[…]` would
     // otherwise match (and destructively revert/unstage) sibling files. The
@@ -1022,6 +1020,8 @@ export class GitService {
     plan: RevertPlan;
     /** The target has the file under its current name. */
     atTarget: boolean;
+    /** The file's index entries. */
+    own: IndexEntry[];
     /** `fileIdentity` of the file, as in the fingerprint. */
     identity: string | undefined;
     /** One of a rename's two names is a parent folder of the other. */
@@ -1035,6 +1035,7 @@ export class GitService {
     const seen: unknown[] = [];
     let atTarget = false;
     let identity: string | undefined;
+    let relEntries: IndexEntry[] = [];
     let replaced = false;
     for (const p of oldPath === undefined ? [relPath] : [relPath, oldPath]) {
       if (p.includes('\uFFFD')) {
@@ -1095,19 +1096,21 @@ export class GitService {
       if (restored && own.length === 0) {
         await this.assertParentsNotStaged(repoRoot, parents);
       }
-      if (restored && (p === oldPath || oldPath === undefined)) {
+      // Also before a deletion, but not of a rename's new name: whether that is
+      // the old one in another case is known, and `revertFileToRef` handles it.
+      if (p === oldPath || oldPath === undefined) {
         // The index finds a tracked file; the disk also finds an untracked one.
         const others = (await this.indexEntries(repoRoot, [`:(icase,literal)${p}`])).map(
           (e) => e.path,
         );
-        if (own.length === 0 && onDisk && !madeWay) others.push(await nameOnDisk(repoRoot, p));
+        if (restored && own.length === 0 && onDisk && !madeWay) others.push(await nameOnDisk(repoRoot, p));
         const alias = others.find(
           (o) => o !== p && o !== relPath && isCaseAlias(repoRoot, o, p),
         );
         if (alias !== undefined) {
           throw new Error(
             `"${p}" and "${alias}" are the same file on this disk, so reverting one would overwrite the other.${
-              own.length === 0 ? ` Revert "${alias}" first.` : ''
+              own.length === 0 ? ` Revert or move "${alias}" first.` : ''
             }`,
           );
         }
@@ -1120,6 +1123,7 @@ export class GitService {
       seen.push(id, own, target);
       if (p === relPath) {
         identity = id;
+        relEntries = own;
         atTarget = restored;
         plan.onDisk = onDisk !== undefined;
         if (differs) {
@@ -1142,7 +1146,14 @@ export class GitService {
       }
     }
     plan.fingerprint = JSON.stringify([ref, relPath, oldPath, seen, plan]);
-    return { plan, atTarget, identity, replaced };
+    return { atTarget, identity, own: relEntries, plan, replaced };
+  }
+
+  private async restoreIndexEntries(repoRoot: string, entries: readonly IndexEntry[]): Promise<void> {
+    if (entries.length === 0) return;
+    await execGit(this.gitPath(), ['update-index', '-z', '--index-info'], repoRoot, {
+      input: entries.map((e) => `${e.mode} ${e.oid} ${e.stage}\t${e.path}\0`).join(''),
+    });
   }
 
   /** Throw if one of the folders `parents` is a file in the index. */

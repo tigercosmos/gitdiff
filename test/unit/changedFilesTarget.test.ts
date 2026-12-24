@@ -436,7 +436,7 @@ describe('ChangedFilesProvider files that are not really in the tree', () => {
     provider.dispose();
   });
 
-  it('lists a file that moved out of the sparse checkout as deleted', async () => {
+  it('still lists a file that moved out of the sparse checkout', async () => {
     const { provider } = setup({
       ...fakeGit,
       listChangedPaths: async () => [{ relPath: 'out/new', status: 'R', origPath: 'in/old' }],
@@ -445,7 +445,7 @@ describe('ChangedFilesProvider files that are not really in the tree', () => {
     await provider.setTarget(TARGET, root);
     assert.deepStrictEqual(
       provider.getAllFiles().map((f: any) => [f.relPath, f.status]),
-      [['in/old', 'D']],
+      [['out/new', 'R']],
     );
     provider.dispose();
   });
