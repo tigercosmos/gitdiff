@@ -625,6 +625,183 @@ describe('GitService', function () {
     assert.ok(fs.existsSync(path.join(wt, 'x\uFFFD.txt')));
   });
 
+  /** `revertFileToRef` must refuse with `reason`, and change neither side. */
+  async function assertRefuses(
+    wt: string,
+    reason: RegExp,
+    relPath: string,
+    renameFrom?: string,
+  ): Promise<void> {
+    const state = (): string =>
+      execFileSync('git', ['ls-files', '--stage', '-v'], { cwd: wt }).toString() +
+      execFileSync('git', ['status', '--porcelain', '-uall'], { cwd: wt }).toString();
+    const before = state();
+    await assert.rejects(svc.planRevert(wt, 'HEAD', relPath, renameFrom), reason);
+    await assert.rejects(svc.revertFileToRef(wt, 'HEAD', relPath, renameFrom), reason);
+    assert.strictEqual(state(), before);
+  }
+
+  it('revertFileToRef refuses to discard a file staged at a parent folder name', async () => {
+    const wt = makeRepo();
+    fs.mkdirSync(path.join(wt, 'p', 'q'), { recursive: true });
+    fs.writeFileSync(path.join(wt, 'p', 'q', 'f'), 'orig\n');
+    commit(wt, 'baseline');
+    git(wt, ['rm', '-rq', 'p']);
+    fs.writeFileSync(path.join(wt, 'p'), 'draft\n');
+    git(wt, ['add', 'p']);
+    fs.unlinkSync(path.join(wt, 'p'));
+    await assertRefuses(wt, /"p" is staged as a file/, 'p/q/f');
+  });
+
+  it('revertFileToRef refuses to write into a folder that is now its own repository', async () => {
+    const wt = makeRepo();
+    fs.mkdirSync(path.join(wt, 'p'));
+    fs.writeFileSync(path.join(wt, 'p', 'f'), 'orig\n');
+    commit(wt, 'baseline');
+    git(wt, ['rm', '-rq', 'p']);
+    fs.mkdirSync(path.join(wt, 'p'));
+    git(path.join(wt, 'p'), ['init', '-q']);
+    fs.writeFileSync(path.join(wt, 'p', 'f'), 'nested work\n');
+    await assertRefuses(wt, /repository of its own/, 'p/f');
+    assert.strictEqual(fs.readFileSync(path.join(wt, 'p', 'f'), 'utf8'), 'nested work\n');
+  });
+
+  it('revertFileToRef refuses a file whose changes git was told to hide', async () => {
+    for (const mark of ['--skip-worktree', '--assume-unchanged']) {
+      const wt = makeRepo();
+      fs.writeFileSync(path.join(wt, 'cfg'), 'v1\n');
+      commit(wt, 'baseline');
+      git(wt, ['update-index', mark, 'cfg']);
+      fs.writeFileSync(path.join(wt, 'cfg'), 'local setup\n');
+      await assertRefuses(wt, /skip-worktree/, 'cfg');
+      assert.strictEqual(fs.readFileSync(path.join(wt, 'cfg'), 'utf8'), 'local setup\n');
+    }
+  });
+
+  it('revertFileToRef refuses to overwrite the other half of a case-only rename', async function () {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'Foo'), 'orig\n');
+    if (!fs.existsSync(path.join(wt, 'foo'))) this.skip();
+    commit(wt, 'baseline');
+    git(wt, ['config', 'diff.renames', 'false']);
+    git(wt, ['mv', '-f', 'Foo', 'foo']);
+    fs.writeFileSync(path.join(wt, 'foo'), 'draft\n');
+    await assertRefuses(wt, /Revert "foo" first/, 'Foo');
+    assert.strictEqual(fs.readFileSync(path.join(wt, 'foo'), 'utf8'), 'draft\n');
+
+    // In the order that the message asks for, both rows revert.
+    await svc.revertFileToRef(wt, 'HEAD', 'foo');
+    await svc.revertFileToRef(wt, 'HEAD', 'Foo');
+    assert.strictEqual(fs.readFileSync(path.join(wt, 'Foo'), 'utf8'), 'orig\n');
+    assert.deepStrictEqual(await svc.listChangedPaths(wt, 'HEAD'), []);
+  });
+
+  it('revertFileToRef does not take a hard link at the old name for the renamed file', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'old'), 'line1\nline2\nline3\n');
+    commit(wt, 'baseline');
+    git(wt, ['mv', 'old', 'new']);
+    fs.appendFileSync(path.join(wt, 'new'), 'draft\n');
+    fs.linkSync(path.join(wt, 'new'), path.join(wt, 'old'));
+    await assertRefuses(wt, /"old"/, 'new', 'old');
+    assert.match(fs.readFileSync(path.join(wt, 'new'), 'utf8'), /draft/);
+  });
+
+  it('revertFileToRef reverts a file that was moved into a folder of its own name', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'x'), 'line1\nline2\nline3\n');
+    commit(wt, 'baseline');
+    git(wt, ['mv', 'x', 'tmp']);
+    fs.mkdirSync(path.join(wt, 'x', 'd'), { recursive: true });
+    git(wt, ['mv', 'tmp', 'x/d/y']);
+
+    // Not while the folder holds anything else.
+    fs.writeFileSync(path.join(wt, 'x', 'notes'), 'work\n');
+    await assertRefuses(wt, /is a folder/, 'x/d/y', 'x');
+    fs.unlinkSync(path.join(wt, 'x', 'notes'));
+
+    await svc.revertFileToRef(wt, 'HEAD', 'x/d/y', 'x');
+    assert.strictEqual(fs.readFileSync(path.join(wt, 'x'), 'utf8'), 'line1\nline2\nline3\n');
+    assert.deepStrictEqual(await svc.listChangedPaths(wt, 'HEAD'), []);
+  });
+
+  it('revertFileToRef restores a file when the environment sets GIT_LITERAL_PATHSPECS', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'f'), 'orig\n');
+    commit(wt, 'baseline');
+    fs.writeFileSync(path.join(wt, 'f'), 'edited\n');
+    process.env.GIT_LITERAL_PATHSPECS = '1';
+    try {
+      await svc.revertFileToRef(wt, 'HEAD', 'f');
+    } finally {
+      delete process.env.GIT_LITERAL_PATHSPECS;
+    }
+    assert.strictEqual(fs.readFileSync(path.join(wt, 'f'), 'utf8'), 'orig\n');
+  });
+
+  it('planRevert tells a staged draft from a staged version that is also in HEAD', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'f'), 'v1\n');
+    commit(wt, 'one');
+    fs.writeFileSync(path.join(wt, 'f'), 'v2\n');
+    commit(wt, 'two');
+    fs.unlinkSync(path.join(wt, 'f'));
+    let plan = await svc.planRevert(wt, 'HEAD~1', 'f');
+    assert.deepStrictEqual([plan.onDisk, plan.stagedDraft], [false, false]);
+
+    fs.writeFileSync(path.join(wt, 'f'), 'draft\n');
+    git(wt, ['add', 'f']);
+    fs.unlinkSync(path.join(wt, 'f'));
+    plan = await svc.planRevert(wt, 'HEAD~1', 'f');
+    assert.deepStrictEqual([plan.onDisk, plan.stagedDraft], [false, true]);
+  });
+
+  it('revertFileToRef refuses once anything has changed since the plan', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'f'), 'orig\n');
+    commit(wt, 'baseline');
+    fs.unlinkSync(path.join(wt, 'f'));
+
+    let plan = await svc.planRevert(wt, 'HEAD', 'f');
+    fs.writeFileSync(path.join(wt, 'f'), 'new work\n');
+    await assert.rejects(
+      svc.revertFileToRef(wt, 'HEAD', 'f', undefined, plan.fingerprint),
+      /changed after you were asked/,
+    );
+    assert.strictEqual(fs.readFileSync(path.join(wt, 'f'), 'utf8'), 'new work\n');
+
+    plan = await svc.planRevert(wt, 'HEAD', 'f');
+    git(wt, ['add', 'f']);
+    await assert.rejects(
+      svc.revertFileToRef(wt, 'HEAD', 'f', undefined, plan.fingerprint),
+      /changed after you were asked/,
+    );
+
+    plan = await svc.planRevert(wt, 'HEAD', 'f');
+    await svc.revertFileToRef(wt, 'HEAD', 'f', undefined, plan.fingerprint);
+    assert.strictEqual(fs.readFileSync(path.join(wt, 'f'), 'utf8'), 'orig\n');
+  });
+
+  it('repoRoot keeps a space at the end of the folder name', async function () {
+    if (process.platform === 'win32') this.skip();
+    const wt = path.join(makeRepo(), 'twin ');
+    fs.mkdirSync(wt);
+    git(wt, ['init', '-q']);
+    assert.strictEqual(await svc.repoRoot(wt), fs.realpathSync.native(wt));
+    assert.strictEqual(path.dirname(await svc.gitDir(wt)), fs.realpathSync.native(wt));
+  });
+
+  it('listSkipWorktreePaths lists what sparse checkout left out', async () => {
+    const wt = makeRepo();
+    for (const d of ['a', 'b']) {
+      fs.mkdirSync(path.join(wt, d));
+      fs.writeFileSync(path.join(wt, d, 'f'), 'x\n');
+    }
+    commit(wt, 'baseline');
+    git(wt, ['sparse-checkout', 'set', '--cone', 'a']);
+    assert.deepStrictEqual(await svc.listSkipWorktreePaths(wt), ['b/f']);
+  });
+
   it('listCommits takes a path with glob characters literally', async () => {
     const wt = makeRepo();
     fs.writeFileSync(path.join(wt, 'a[1].txt'), 'x\n');
@@ -917,7 +1094,7 @@ describe('GitService.gitDir', function () {
   });
 });
 
-describe('GitService.isBranch', function () {
+describe('GitService.branchTip', function () {
   this.timeout(20000);
   const svc = new GitService();
   let root: string;
@@ -934,32 +1111,45 @@ describe('GitService.isBranch', function () {
     git(root, ['update-ref', 'refs/remotes/origin/main', sha]);
   });
 
-  it('true for a local branch', async () => {
-    assert.strictEqual(await svc.isBranch(root, 'main'), true);
+  it('resolves a local branch', async () => {
+    assert.strictEqual(await svc.branchTip(root, 'main'), sha);
   });
 
-  it('true for a local branch with slashes in the name', async () => {
-    assert.strictEqual(await svc.isBranch(root, 'feature/deep/name'), true);
+  it('resolves a local branch with slashes in the name', async () => {
+    assert.strictEqual(await svc.branchTip(root, 'feature/deep/name'), sha);
   });
 
-  it('true for a remote-tracking branch', async () => {
-    assert.strictEqual(await svc.isBranch(root, 'origin/main'), true);
+  it('resolves a remote-tracking branch', async () => {
+    assert.strictEqual(await svc.branchTip(root, 'origin/main'), sha);
   });
 
-  it('false for a tag, even though it resolves to a commit', async () => {
-    assert.strictEqual(await svc.isBranch(root, 'v1.0'), false);
+  it('undefined for a tag, even though it resolves to a commit', async () => {
+    assert.strictEqual(await svc.branchTip(root, 'v1.0'), undefined);
   });
 
-  it('false for a SHA and for relative revisions', async () => {
-    assert.strictEqual(await svc.isBranch(root, sha), false);
-    assert.strictEqual(await svc.isBranch(root, 'main~0'), false);
+  it('is not misled by a tag of the same name', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'a.txt'), '1\n');
+    commit(wt, 'one');
+    const tip = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wt }).toString().trim();
+    git(wt, ['branch', 'topic']);
+    fs.writeFileSync(path.join(wt, 'a.txt'), '2\n');
+    commit(wt, 'two');
+    git(wt, ['tag', 'topic']);
+    assert.strictEqual(await svc.branchTip(wt, 'topic'), tip);
+    assert.notStrictEqual(await svc.verifyRef(wt, 'topic'), tip);
   });
 
-  it('false for nonexistent names, empty input, and leading-dash input', async () => {
-    assert.strictEqual(await svc.isBranch(root, 'no-such-branch'), false);
-    assert.strictEqual(await svc.isBranch(root, ''), false);
-    assert.strictEqual(await svc.isBranch(root, '   '), false);
-    assert.strictEqual(await svc.isBranch(root, '--all'), false);
+  it('undefined for a SHA and for relative revisions', async () => {
+    assert.strictEqual(await svc.branchTip(root, sha), undefined);
+    assert.strictEqual(await svc.branchTip(root, 'main~0'), undefined);
+  });
+
+  it('undefined for nonexistent names, empty input, and leading-dash input', async () => {
+    assert.strictEqual(await svc.branchTip(root, 'no-such-branch'), undefined);
+    assert.strictEqual(await svc.branchTip(root, ''), undefined);
+    assert.strictEqual(await svc.branchTip(root, '   '), undefined);
+    assert.strictEqual(await svc.branchTip(root, '--all'), undefined);
   });
 });
 

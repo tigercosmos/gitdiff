@@ -792,6 +792,106 @@ describe('Changed Files — rows, refresh and revert (e2e)', function () {
     }
   });
 
+  it('revertFile leaves a file alone that appeared while the prompt was open', async () => {
+    const api = await getApi();
+    const root = makeRepo();
+    const file = path.join(root, 'a.ts');
+    fs.writeFileSync(file, 'v1\n');
+    commit(root, 'v1');
+    fs.unlinkSync(file);
+    const ref = git(root, ['rev-parse', 'HEAD']).trim();
+    await api.changedFiles.setTarget({ ref, display: 'HEAD' }, realRepoPath(root));
+    const row = api.changedFiles.getAllFiles()[0];
+
+    const warn = vscode.window.showWarningMessage;
+    const error = vscode.window.showErrorMessage;
+    const errors: string[] = [];
+    const patched = vscode.window as unknown as Record<string, unknown>;
+    patched.showWarningMessage = async (message: string) => {
+      assert.match(message, /brings the deleted file back\./);
+      fs.writeFileSync(file, 'new work\n');
+      return 'Revert';
+    };
+    patched.showErrorMessage = async (message: string) => void errors.push(message);
+    try {
+      await vscode.commands.executeCommand('gitdiff.changedFiles.revertFile', row);
+    } finally {
+      patched.showWarningMessage = warn;
+      patched.showErrorMessage = error;
+    }
+    assert.match(errors.join(), /changed after you were asked/);
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), 'new work\n');
+  });
+
+  it('revertFile says that a staged draft of a deleted file goes too', async () => {
+    const api = await getApi();
+    const root = makeRepo();
+    const file = path.join(root, 'a.ts');
+    fs.writeFileSync(file, 'v1\n');
+    commit(root, 'v1');
+    fs.writeFileSync(file, 'draft\n');
+    git(root, ['add', 'a.ts']);
+    fs.unlinkSync(file);
+    const ref = git(root, ['rev-parse', 'HEAD']).trim();
+    await api.changedFiles.setTarget({ ref, display: 'HEAD' }, realRepoPath(root));
+    const prompts = await withWarningResponse(undefined, async () => {
+      await vscode.commands.executeCommand(
+        'gitdiff.changedFiles.revertFile',
+        api.changedFiles.getAllFiles()[0],
+      );
+    });
+    assert.match(prompts.join(), /discards the changes to it that you staged/);
+    assert.strictEqual(git(root, ['show', ':a.ts']), 'draft\n');
+  });
+
+  it('refresh follows the branch, not a new tag of the same name', async () => {
+    const api = await getApi();
+    const root = makeRepo();
+    const file = path.join(root, 'a.ts');
+    fs.writeFileSync(file, 'v1\n');
+    commit(root, 'v1');
+    git(root, ['branch', 'topic']);
+    const ref = git(root, ['rev-parse', 'HEAD']).trim();
+    fs.writeFileSync(file, 'v2\n');
+    commit(root, 'v2');
+    fs.writeFileSync(file, 'WT\n');
+    await api.changedFiles.setTarget({ ref, display: 'topic', branch: 'topic' }, realRepoPath(root));
+    await vscode.commands.executeCommand(
+      'gitdiff.changedFiles.openFile',
+      api.changedFiles.getAllFiles()[0],
+    );
+    await settle();
+    git(root, ['tag', 'topic']);
+    await vscode.commands.executeCommand('gitdiff.refresh');
+    await settle();
+    assert.strictEqual(new URLSearchParams(activeDiff().original.query).get('ref'), ref);
+    assert.strictEqual(api.changedFiles.getCurrentTarget()?.ref, ref);
+  });
+
+  it('refresh shows the old content once git sees a new file as renamed', async () => {
+    const api = await getApi();
+    const root = makeRepo();
+    fs.writeFileSync(path.join(root, 'old.ts'), 'one\ntwo\nthree\n');
+    commit(root, 'v1');
+    fs.copyFileSync(path.join(root, 'old.ts'), path.join(root, 'new.ts'));
+    const ref = git(root, ['rev-parse', 'HEAD']).trim();
+    await api.changedFiles.setTarget({ ref, display: 'HEAD' }, realRepoPath(root));
+    await vscode.commands.executeCommand(
+      'gitdiff.changedFiles.openFile',
+      api.changedFiles.getAllFiles()[0],
+    );
+    await settle();
+    const left = async (): Promise<string> =>
+      (await vscode.workspace.openTextDocument(activeDiff().original)).getText();
+    assert.strictEqual(await left(), '');
+
+    git(root, ['rm', '-q', 'old.ts']);
+    git(root, ['add', 'new.ts']);
+    await vscode.commands.executeCommand('gitdiff.refresh');
+    await settle();
+    assert.strictEqual(await left(), 'one\ntwo\nthree\n');
+  });
+
   it('gives up on a runaway search pattern with an error', async () => {
     const root = makeRepo();
     const absPath = path.join(root, 'a.txt');

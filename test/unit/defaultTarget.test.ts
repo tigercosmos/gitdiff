@@ -19,7 +19,8 @@ function fakeGit(
       if (!sha) throw new Error(`'${name}' is not a valid revision`);
       return sha;
     },
-    isBranch: async (_root: string, name: string): Promise<boolean> => branches.includes(name),
+    branchTip: async (_root: string, name: string): Promise<string | undefined> =>
+      branches.includes(name) ? refs[name] : undefined,
   };
 }
 

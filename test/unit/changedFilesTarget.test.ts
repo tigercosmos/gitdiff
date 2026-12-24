@@ -27,6 +27,7 @@ const fakeGit = {
   listChangedPaths: async () => [{ relPath: 'src/a.ts', status: 'M' as const }],
   listUntrackedPaths: async () => [],
   listWorktrees: async () => [],
+  listSkipWorktreePaths: async () => [],
   diffNumstat: async () => [{ relPath: 'src/a.ts', counts: { added: 3, deleted: 1 } }],
 };
 
@@ -408,6 +409,71 @@ describe('ChangedFilesProvider ignored copy of a removed file', () => {
       provider.dispose();
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('ChangedFilesProvider files that are not really in the tree', () => {
+  let root: string;
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitdiff-absent-'));
+  });
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it('leaves out what sparse checkout left out, but no other missing file', async () => {
+    fs.writeFileSync(path.join(root, 'here.ts'), 'x\n');
+    const { provider } = setup({
+      ...fakeGit,
+      listChangedPaths: async () =>
+        ['here.ts', 'outside.ts', 'racing.ts'].map((relPath) => ({ relPath, status: 'M' })),
+      listSkipWorktreePaths: async () => ['outside.ts', 'here.ts'],
+    });
+    await provider.setTarget(TARGET, root);
+    assert.deepStrictEqual(
+      provider.getAllFiles().map((f: any) => f.relPath),
+      ['here.ts', 'racing.ts'],
+    );
+    provider.dispose();
+  });
+
+  it('keeps a deleted file deleted when its folder became a link to another', async function () {
+    fs.mkdirSync(path.join(root, 'other'));
+    fs.writeFileSync(path.join(root, 'other', 'f'), 'x\n');
+    try {
+      fs.symlinkSync(path.join(root, 'other'), path.join(root, 'orig'));
+    } catch {
+      this.skip();
+    }
+    const { provider } = setup({
+      ...fakeGit,
+      listChangedPaths: async () => [{ relPath: 'orig/f', status: 'D' }],
+    });
+    await provider.setTarget(TARGET, root);
+    assert.strictEqual(provider.getAllFiles()[0].status, 'D');
+    provider.dispose();
+  });
+});
+
+describe('ChangedFilesProvider row clicks', () => {
+  it('ignores a click on a row of a list from another repo', async () => {
+    const original = stub.commands.executeCommand;
+    const ran: string[] = [];
+    stub.commands.executeCommand = async (command: string, arg?: { absPath?: string }) => {
+      if (/File$/.test(command)) ran.push(`${command} ${arg?.absPath}`);
+    };
+    try {
+      const { provider, posted, send } = setup();
+      await provider.setTarget(TARGET, '/repo');
+      const relPath = 'src/a.ts';
+      assert.strictEqual(lastFilesMessage(posted).repoPath, '/repo');
+      send({ type: 'revertFile', relPath, repoPath: '/other' });
+      send({ type: 'openFile', relPath, repoPath: '/other' });
+      assert.deepStrictEqual(ran, []);
+      send({ type: 'revertFile', relPath, repoPath: '/repo' });
+      assert.strictEqual(ran.length, 1);
+      provider.dispose();
+    } finally {
+      stub.commands.executeCommand = original;
     }
   });
 });

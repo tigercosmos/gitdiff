@@ -25,6 +25,19 @@ export interface ExecGitOptions {
   input?: string | Buffer;
 }
 
+/**
+ * The caller's environment, less the variables that change what a pathspec
+ * means: with `GIT_LITERAL_PATHSPECS` set, `:(literal)a.txt` names a file that
+ * does not exist, and Revert would delete `a.txt` instead of restoring it.
+ */
+function gitEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^GIT_(LITERAL|GLOB|NOGLOB|ICASE)_PATHSPECS$/i.test(key)) delete env[key];
+  }
+  return env;
+}
+
 export function execGit(
   gitPath: string,
   args: readonly string[],
@@ -40,7 +53,7 @@ export function execGit(
     // take optional locks (e.g. the index refresh lock), or they can race
     // VS Code's built-in git extension / the user's own terminal git and
     // fail with "index.lock exists".
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+    env: { ...gitEnv(), GIT_OPTIONAL_LOCKS: '0' },
   };
   return new Promise((resolve, reject) => {
     const child = execFile(gitPath, [...args], opts, (err, stdout, stderr) => {

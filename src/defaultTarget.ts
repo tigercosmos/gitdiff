@@ -36,19 +36,18 @@ export function defaultTargetCandidates(setting: unknown, originHead?: string): 
  * Returns undefined when no candidate resolves.
  */
 export async function resolveDefaultTarget(
-  git: Pick<GitService, 'verifyRef' | 'isBranch'>,
+  git: Pick<GitService, 'verifyRef' | 'branchTip'>,
   repoRoot: string,
   candidates: readonly string[],
 ): Promise<PickedRef | undefined> {
   for (const name of candidates) {
-    let sha: string;
+    const tip = await git.branchTip(repoRoot, name).catch(() => undefined);
+    if (tip !== undefined) return { ref: tip, display: name, branch: name };
     try {
-      sha = await git.verifyRef(repoRoot, name);
+      return { ref: await git.verifyRef(repoRoot, name), display: name };
     } catch {
-      continue;
+      // Try the next one.
     }
-    const branch = await git.isBranch(repoRoot, name).catch(() => false);
-    return { ref: sha, display: name, ...(branch ? { branch: name } : {}) };
   }
   return undefined;
 }
@@ -67,7 +66,7 @@ export type DefaultTargetLookup =
  * normal, not an error, so there is nothing to show.
  */
 export async function lookupDefaultTarget(
-  git: Pick<GitService, 'verifyRef' | 'isBranch' | 'remoteHead'>,
+  git: Pick<GitService, 'verifyRef' | 'branchTip' | 'remoteHead'>,
   repoRoot: string,
   setting: unknown,
 ): Promise<DefaultTargetLookup | undefined> {

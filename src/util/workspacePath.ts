@@ -81,34 +81,47 @@ export async function workspaceUriMapper(
 }
 
 const LINKS_TTL_MS = 10_000;
-const linkCache = new Map<string, { links: Promise<Mount[]>; expires: number }>();
+const linkCache = new Map<string, { links: Promise<string[]>; expires: number }>();
 
 /**
  * Symlinks directly inside `folder`. One level only, the depth at which VS
- * Code's git extension looks for repositories by default. Cached briefly, since
- * opening several diffs in a row would otherwise list the folder each time.
+ * Code's git extension looks for repositories by default. The names are cached
+ * briefly, since opening several diffs in a row would otherwise list the folder
+ * each time. Where they lead is not: a link that now points at another repo
+ * would open that repo's file for editing.
  */
-function linksIn(folder: string): Promise<Mount[]> {
+async function linksIn(folder: string): Promise<Mount[]> {
   const now = Date.now();
   for (const [key, entry] of linkCache) if (entry.expires <= now) linkCache.delete(key);
-  const hit = linkCache.get(folder);
-  if (hit) return hit.links;
-  const links = readLinks(folder).catch(() => []);
-  linkCache.set(folder, { links, expires: now + LINKS_TTL_MS });
-  return links;
-}
-
-async function readLinks(folder: string): Promise<Mount[]> {
-  const entries = await fs.promises.readdir(folder, { withFileTypes: true });
+  let hit = linkCache.get(folder);
+  if (!hit) {
+    hit = { links: linkNames(folder).catch(() => []), expires: now + LINKS_TTL_MS };
+    linkCache.set(folder, hit);
+  }
   const mounts = await Promise.all(
-    entries
-      .filter((e) => e.isSymbolicLink())
-      .map(async (e) => {
-        const shown = path.join(folder, e.name);
-        // A dangling link leads nowhere.
-        const real = await fs.promises.realpath(shown).catch(() => undefined);
-        return real === undefined ? undefined : { real, shown };
-      }),
+    (await hit.links).map(async (shown) => {
+      // A dangling link leads nowhere.
+      const real = await fs.promises.realpath(shown).catch(() => undefined);
+      return real === undefined ? undefined : { real, shown };
+    }),
   );
   return mounts.filter((m): m is Mount => m !== undefined);
+}
+
+async function linkNames(folder: string): Promise<string[]> {
+  const entries = await fs.promises.readdir(folder, { withFileTypes: true });
+  return entries.filter((e) => e.isSymbolicLink()).map((e) => path.join(folder, e.name));
+}
+
+/**
+ * True when a folder between `repoRoot` and `relPath` is a symbolic link. Git
+ * does not look through one, so a file it lists there is gone, and opening its
+ * path would reach some other file.
+ */
+export async function isBehindSymlink(repoRoot: string, relPath: string): Promise<boolean> {
+  for (let dir = path.posix.dirname(relPath); dir !== '.'; dir = path.posix.dirname(dir)) {
+    const st = await fs.promises.lstat(path.join(repoRoot, dir)).catch(() => undefined);
+    if (st?.isSymbolicLink()) return true;
+  }
+  return false;
 }
