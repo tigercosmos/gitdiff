@@ -17,8 +17,9 @@ export class RemoteWebCache {
 
   get(repoRoot: string): Promise<RemoteWeb | undefined> {
     const now = Date.now();
+    for (const [key, entry] of this.entries) if (entry.expires <= now) this.entries.delete(key);
     const hit = this.entries.get(repoRoot);
-    if (hit && hit.expires > now) return hit.value;
+    if (hit) return hit.value;
     // Best-effort (links only): swallow any failure so a hover never breaks on
     // a repo without a usable remote.
     const value = Promise.resolve()

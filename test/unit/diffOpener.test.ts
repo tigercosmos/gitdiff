@@ -132,6 +132,19 @@ describe('DiffOpener in a symlinked workspace', () => {
     });
   });
 
+  it('notices at once that a link now leads to another repo', async () => {
+    const parent = path.join(base, 'parent2');
+    const link = path.join(parent, 'current');
+    const file = path.join(root, 'pkg/a.txt');
+    fs.mkdirSync(parent);
+    fs.symlinkSync(root, link);
+    assert.strictEqual((await open([parent], file)).right, path.join(link, 'pkg/a.txt'));
+    fs.unlinkSync(link);
+    fs.mkdirSync(path.join(base, 'elsewhere'));
+    fs.symlinkSync(path.join(base, 'elsewhere'), link);
+    assert.strictEqual((await open([parent], file)).right, file);
+  });
+
   it('maps through a link in a workspace folder to a subfolder of the repo', async () => {
     const ws = path.join(base, 'ws');
     fs.mkdirSync(ws);

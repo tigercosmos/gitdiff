@@ -1,14 +1,14 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { EMPTY_TREE_SHA, GitService } from './gitService';
+import { EMPTY_TREE_SHA, GitService, type RevertPlan } from './gitService';
 import { GitShowProvider, GITDIFF_SCHEME } from './gitShowProvider';
 import { ActiveDiffTracker } from './activeDiffTracker';
 import { DiffOpener } from './diffOpener';
 import { multiDiffAvailable, planAllChanges, ChangeEntry } from './allChanges';
 import { RefPicker, type PickedRef } from './refPicker';
 import { decodeGitdiffUri, encodeGitdiffUri } from './util/uri';
-import { samePath, workspaceUriMapper } from './util/workspacePath';
+import { isBehindSymlink, samePath, workspaceUriMapper } from './util/workspacePath';
 import { ChangedFilesProvider, ChangedFile, VIEW_ID, filterFiles } from './changedFilesProvider';
 import { BlameHoverProvider } from './blameHoverProvider';
 import { CurrentLineBlameController } from './currentLineBlame';
@@ -188,7 +188,14 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
       'gitdiff.changedFiles.openFile',
       async (file: ChangedFile) => {
         const target = changedFiles.getCurrentTarget();
-        if (!target) return;
+        const repoRoot = changedFiles.getCurrentRepoRoot();
+        if (!target || !repoRoot) return;
+        if (await isBehindSymlink(repoRoot, file.relPath)) {
+          void vscode.window.showWarningMessage(
+            `GitDiff: ${file.relPath} was deleted, and its folder is now a symbolic link — diff not supported.`,
+          );
+          return;
+        }
         await opener.open(vscode.Uri.file(file.absPath), target, file.origPath ?? null);
       },
     ),
@@ -290,8 +297,26 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
           );
           return;
         }
+        // For a rename, pass the old path so the revert also restores the
+        // original name. Only for `R` — a copy's source is an unrelated file
+        // that may carry edits the user didn't ask to discard.
+        const renameFrom = file.status === 'R' ? file.origPath : undefined;
+        const failed = (err: unknown): void => {
+          void vscode.window.showErrorMessage(
+            `GitDiff: failed to revert ${file.relPath}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        };
+        let plan: RevertPlan;
+        try {
+          plan = await git.planRevert(repoRoot, target.ref, file.relPath, renameFrom);
+        } catch (err) {
+          failed(err);
+          return;
+        }
         const choice = await vscode.window.showWarningMessage(
-          await revertPrompt(file, target),
+          revertPrompt(file, target, plan),
           { modal: true },
           'Revert',
         );
@@ -316,18 +341,15 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
           // consistent with the diff the user is looking at. Re-resolving a
           // branch that advanced since selection would restore content that
           // doesn't match the displayed comparison.
-          //
-          // For a rename, pass the old path so the revert also restores the
-          // original name. Only for `R` — a copy's source is an unrelated file
-          // that may carry edits the user didn't ask to discard.
-          const renameFrom = file.status === 'R' ? file.origPath : undefined;
-          await git.revertFileToRef(repoRoot, target.ref, file.relPath, renameFrom);
-        } catch (err) {
-          void vscode.window.showErrorMessage(
-            `GitDiff: failed to revert ${file.relPath}: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
+          await git.revertFileToRef(
+            repoRoot,
+            target.ref,
+            file.relPath,
+            renameFrom,
+            plan.fingerprint,
           );
+        } catch (err) {
+          failed(err);
           return;
         }
         await changedFiles.refresh();
@@ -367,7 +389,7 @@ export async function deactivate(): Promise<void> {
 }
 
 /** Say exactly what a revert discards, and which commit it goes back to. */
-async function revertPrompt(file: ChangedFile, target: PickedRef): Promise<string> {
+function revertPrompt(file: ChangedFile, target: PickedRef, plan: RevertPlan): string {
   const to = target.ref.startsWith(target.display)
     ? target.display
     : `${target.display} (${target.ref.slice(0, 8)})`;
@@ -377,13 +399,11 @@ async function revertPrompt(file: ChangedFile, target: PickedRef): Promise<strin
   if (file.status === 'A' || file.status === 'C' || file.status === '?') {
     return `Revert "${file.relPath}" to ${to}? The file does not exist there, so this deletes it, with all its staged and unstaged changes.`;
   }
-  // Look for the file itself: an ignored copy may have taken its place.
-  const onDisk = await fs.promises.lstat(file.absPath).then(
-    () => true,
-    () => false,
-  );
-  if (file.status === 'D' && !onDisk) {
-    return `Revert "${file.relPath}" to ${to}? This brings the deleted file back.`;
+  // Whether it is really gone: an ignored copy may have taken its place.
+  if (file.status === 'D' && !plan.onDisk) {
+    return `Revert "${file.relPath}" to ${to}? This brings the deleted file back${
+      plan.stagedDraft ? ', and discards the changes to it that you staged' : ''
+    }.`;
   }
   return `Revert "${file.relPath}" to ${to}? This discards all your staged and unstaged changes to this file.`;
 }
@@ -501,6 +521,22 @@ async function workingSideChanged(right: vscode.Uri, fileUri: vscode.Uri): Promi
   return onDisk !== (right.scheme === 'file');
 }
 
+/** Whether the diff should now show the file at the target under another name. */
+async function originalPathChanged(
+  git: GitService,
+  { ref, repoRoot, relPath, workingPath = relPath }: ReturnType<typeof decodeGitdiffUri>,
+): Promise<boolean> {
+  if (ref === EMPTY_TREE_SHA) return false;
+  try {
+    if (await git.pathExistsAtRef(repoRoot, ref, workingPath)) return workingPath !== relPath;
+    const rows = await git.listChangedPaths(repoRoot, ref);
+    const row = rows.find((r) => r.relPath === workingPath);
+    return (row?.origPath ?? workingPath) !== relPath;
+  } catch {
+    return false;
+  }
+}
+
 function* openGitdiffTabs(): Generator<{ uri: vscode.Uri; tab: vscode.Tab }> {
   for (const group of vscode.window.tabGroups.all) {
     for (const tab of group.tabs) {
@@ -611,25 +647,29 @@ async function refreshOrCloseUnsupported(
   let branchAdvanced = false;
   if (parts.branch) {
     try {
-      const newSha = await git.verifyRef(parts.repoRoot, parts.branch);
-      if (newSha !== parts.ref) {
+      // Undefined when the branch was deleted or renamed: leave the SHA pinned.
+      const newSha = await git.branchTip(parts.repoRoot, parts.branch);
+      if (newSha !== undefined && newSha !== parts.ref) {
         effectiveSha = newSha;
         branchAdvanced = true;
       }
     } catch {
-      // Branch was deleted or renamed; leave SHA pinned.
+      // git failed; leave the SHA pinned.
     }
   }
 
   // Re-open rather than re-render when the diff itself is out of date: the
-  // branch has moved, or the working file has been deleted or has come back.
+  // branch has moved, the working file has been deleted or has come back, or git
+  // now gives the file another old name, or none.
   // Not for a commit's own diff, whose modified side is no working-tree file.
   const input = tab?.input;
   if (tab && reopen && input instanceof vscode.TabInputTextDiff) {
     const fileUri = workingFileUri({ left: uri, right: input.modified });
     if (
       fileUri.scheme === 'file' &&
-      (branchAdvanced || (await workingSideChanged(input.modified, fileUri)))
+      (branchAdvanced ||
+        (await workingSideChanged(input.modified, fileUri)) ||
+        (await originalPathChanged(git, parts)))
     ) {
       const picked = {
         ref: effectiveSha,
@@ -648,6 +688,7 @@ async function refreshOrCloseUnsupported(
         sidebarBefore?.branch === parts.branch &&
         // Unless the sidebar has moved meanwhile, perhaps past this commit.
         changedFiles.getCurrentTarget()?.ref === sidebarBefore?.ref &&
+        changedFiles.getCurrentTarget()?.branch === sidebarBefore?.branch &&
         sidebarBefore?.ref !== effectiveSha &&
         sidebarRoot !== undefined &&
         samePath(sidebarRoot, parts.repoRoot)

@@ -7,7 +7,7 @@ import { hasNulInSniff } from './util/encoding';
 import { compilePatterns } from './util/glob';
 import { compileSearch } from './util/search';
 import { RegexScanner } from './util/regexScan';
-import { canonicalize, contains, samePath } from './util/workspacePath';
+import { canonicalize, contains, isBehindSymlink, samePath } from './util/workspacePath';
 import type { PickedRef } from './refPicker';
 
 export type ChangeStatus = 'M' | 'A' | 'D' | 'R' | 'C' | 'T' | 'U' | '?';
@@ -495,7 +495,7 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
       const exclude = computeWorktreeExclusion(repoRoot, worktrees);
       const seen = new Map<string, ChangedFile>();
       const renamedFrom = new Set<string>();
-      const out: ChangedFile[] = [];
+      let out: ChangedFile[] = [];
       for (const entry of tracked) {
         if (seen.has(entry.relPath)) continue;
         const file: ChangedFile = { ...entry, absPath: path.join(repoRoot, entry.relPath) };
@@ -528,18 +528,35 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
         const key = f.relPath.toLowerCase();
         lower.set(key, (lower.get(key) ?? 0) + 1);
       }
+      const absent = new Set<ChangedFile>();
       await mapPool(
-        out.filter((f) => f.status === 'D' && lower.get(f.relPath.toLowerCase()) === 1),
+        out.filter((f) =>
+          f.status === 'D' ? lower.get(f.relPath.toLowerCase()) === 1 : f.status !== '?',
+        ),
         CONTENT_SCAN_CONCURRENCY,
         async (f) => {
           const st = await fs.promises.lstat(f.absPath).catch(() => undefined);
-          if (!st || st.isDirectory()) return;
+          if (f.status !== 'D') {
+            if (!st) absent.add(f);
+            return;
+          }
+          if (!st || st.isDirectory() || (await isBehindSymlink(repoRoot, f.relPath))) return;
           f.status = 'M';
           recreated.add(f.relPath);
         },
         () => token !== this.listSeq,
       );
       if (token !== this.listSeq) return;
+      if (absent.size > 0) {
+        // git reports a missing file as deleted, unless sparse checkout left it
+        // out: then it compares the index, for a file that is not in the tree.
+        const skipped = new Set(
+          await this.git.listSkipWorktreePaths(repoRoot).catch(() => [] as string[]),
+        );
+        if (token !== this.listSeq) return;
+        // Keep a rename: it also says that the old name is gone from the tree.
+        out = out.filter((f) => f.status === 'R' || !absent.has(f) || !skipped.has(f.relPath));
+      }
       out.sort(byRelPath);
       if (withCounts) {
         const byPath = new Map((numstat ?? []).map((n) => [n.relPath, n.counts]));
@@ -593,7 +610,15 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
 
   private async onMessage(msg: unknown): Promise<void> {
     if (!msg || typeof msg !== 'object') return;
-    const m = msg as { type?: string; filter?: Partial<FilterState>; relPath?: string };
+    const m = msg as {
+      type?: string;
+      filter?: Partial<FilterState>;
+      relPath?: string;
+      repoPath?: string;
+    };
+    // A click on a row of a list that has since been replaced by another
+    // repo's, which may have a file of the same name.
+    const isStale = m.repoPath !== undefined && m.repoPath !== this.target?.repoRoot;
     switch (m.type) {
       case 'ready':
         this.post({
@@ -618,7 +643,7 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
         break;
       }
       case 'openFile': {
-        if (!m.relPath) return;
+        if (!m.relPath || isStale) return;
         const file = this.files.find((f) => f.relPath === m.relPath);
         if (file) {
           await vscode.commands.executeCommand('gitdiff.changedFiles.openFile', file);
@@ -626,7 +651,7 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
         break;
       }
       case 'revertFile': {
-        if (!m.relPath) return;
+        if (!m.relPath || isStale) return;
         const file = this.files.find((f) => f.relPath === m.relPath);
         if (file) {
           await vscode.commands.executeCommand('gitdiff.changedFiles.revertFile', file);
@@ -1283,11 +1308,18 @@ body {
 
   // Event-delegate: one listener on the list, reading data-rel off the
   // clicked row. Avoids attaching/detaching N listeners on every render.
+  function postRow(type, li) {
+    vscode.postMessage({
+      type: type,
+      relPath: li.getAttribute('data-rel'),
+      repoPath: lastPayload ? lastPayload.repoPath : undefined,
+    });
+  }
   function activateRow(li) {
-    vscode.postMessage({ type: 'openFile', relPath: li.getAttribute('data-rel') });
+    postRow('openFile', li);
   }
   function revertRow(li) {
-    vscode.postMessage({ type: 'revertFile', relPath: li.getAttribute('data-rel') });
+    postRow('revertFile', li);
   }
   // Both row kinds: file rows carry data-rel, folder rows data-dir.
   const ROW_SEL = 'li[data-rel], li[data-dir]';

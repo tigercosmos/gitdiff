@@ -55,7 +55,9 @@ export class RefPicker {
     });
     if (!picked?.ref) return undefined;
     try {
-      const sha = await this.git.verifyRef(repoRoot, picked.ref);
+      // Not verifyRef: it could find a tag of the same name.
+      const sha = await this.git.branchTip(repoRoot, picked.ref);
+      if (sha === undefined) throw new Error(`GitDiff: branch '${picked.ref}' no longer exists.`);
       return { ref: sha, display: picked.ref, branch: picked.ref };
     } catch (err) {
       void vscode.window.showErrorMessage(
@@ -142,6 +144,8 @@ export class RefPicker {
       void vscode.window.showErrorMessage('GitDiff: Not a git repository.');
       return undefined;
     }
+    const tip = await this.git.branchTip(repoRoot, typed).catch(() => undefined);
+    if (tip !== undefined) return { ref: tip, display: typed, branch: typed };
     let full: string;
     try {
       full = await this.git.verifyRef(repoRoot, typed);
@@ -150,10 +154,6 @@ export class RefPicker {
         err instanceof Error ? err.message : `GitDiff: invalid revision '${typed}'`,
       );
       return undefined;
-    }
-    const isBranch = await this.git.isBranch(repoRoot, typed).catch(() => false);
-    if (isBranch) {
-      return { ref: full, display: typed, branch: typed };
     }
     // A SHA prefix reads better shortened from the *full* SHA; any other
     // revision (tag, HEAD~2, …) is most recognizable as what the user typed.
