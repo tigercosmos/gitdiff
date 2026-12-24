@@ -721,6 +721,7 @@ describe('GitService', function () {
     git(wt, ['update-index', '--add', '--cacheinfo', `100644,${oid},foo`]);
     fs.writeFileSync(path.join(wt, 'Foo'), 'draft\n');
     await assertRefuses(wt, /same file on this disk/, 'foo');
+    await assertRefuses(wt, /same file on this disk/, 'foo', 'old');
     assert.strictEqual(fs.readFileSync(path.join(wt, 'Foo'), 'utf8'), 'draft\n');
   });
 
@@ -766,6 +767,13 @@ describe('GitService', function () {
       await assert.rejects(svc.revertFileToRef(wt, 'HEAD', 'p/f'), /EACCES/);
       const staged = execFileSync('git', ['show', ':p/f'], { cwd: wt }).toString();
       assert.strictEqual(staged, 'staged\n');
+      // Nor is a rename reverted by half.
+      git(wt, ['commit', '-qm', 'two', '--', 'seed', 'p/f']);
+      fs.chmodSync(dir, 0o755);
+      git(wt, ['mv', 'seed', 'p/seed']);
+      fs.chmodSync(dir, 0o555);
+      await assert.rejects(svc.revertFileToRef(wt, 'HEAD', 'p/seed', 'seed'), /EACCES/);
+      assert.ok(!fs.existsSync(path.join(wt, 'seed')));
     } finally {
       fs.chmodSync(dir, 0o755);
     }
@@ -1265,6 +1273,11 @@ describe('GitService.branchTip', function () {
     const remote = await svc.listBranchesRemote(wt);
     assert.strictEqual(remote.length, 1, 'origin/HEAD is not a branch of its own');
     assert.strictEqual(await svc.branchTip(wt, remote[0].name), one);
+    git(wt, ['branch', remote[0].name]);
+    assert.strictEqual(await svc.branchTip(wt, remote[0].name), one, 'the longer name is exact');
+    for (const b of [...(await svc.listBranchesLocal(wt)), ...(await svc.listBranchesRemote(wt))]) {
+      assert.ok(await svc.branchTip(wt, b.name), `${b.name} is listed, so it must resolve`);
+    }
   });
 
   it('undefined for a full ref name, whatever branch looks like it', async () => {

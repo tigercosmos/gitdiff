@@ -468,11 +468,12 @@ export class GitService {
     const trimmed = name.trim();
     // Like git, take a full SHA for the commit even if a branch has that name.
     if (!trimmed || trimmed.startsWith('-') || FULL_SHA_RE.test(trimmed)) return undefined;
-    // A full name says itself what it is, for example a tag.
-    if (trimmed.startsWith('refs/')) return undefined;
-    const refs = [`refs/heads/${trimmed}`, `refs/remotes/${trimmed}`];
-    // git's own way to tell a branch from a tag: `heads/topic`.
-    if (/^(heads|remotes)\//.test(trimmed)) refs.push(`refs/${trimmed}`);
+    // git's longer names, for when `topic` alone would name something else:
+    // `heads/topic`, or even `refs/heads/topic`. Any other `refs/…` is no branch.
+    const isFull = trimmed.startsWith('refs/');
+    const full = isFull ? trimmed : `refs/${trimmed}`;
+    const refs = /^refs\/(heads|remotes)\//.test(full) ? [full] : [];
+    if (!isFull) refs.push(`refs/heads/${trimmed}`, `refs/remotes/${trimmed}`);
     const tips = await Promise.all(
       refs.map(async (ref) => {
         const r = await execGit(
@@ -917,8 +918,9 @@ export class GitService {
       }
     };
     const removeConfirmed = async (): Promise<void> => {
-      if (identity === undefined || (await fileIdentity(abs)) === undefined) return;
+      if (identity === undefined) return;
       try {
+        if ((await fileIdentity(abs)) === undefined) return;
         await assertUnchanged();
         // Never recursive: this command is about one file.
         await fs.promises.rm(abs, { force: true });
@@ -929,6 +931,10 @@ export class GitService {
         throw err;
       }
     };
+    // A folder that allows no deletion would leave a rename reverted by half.
+    if (!atTarget && !replaced && identity !== undefined) {
+      await fs.promises.access(path.dirname(abs), fs.constants.W_OK);
+    }
     // `:(literal)` pathspec magic: `--` only ends options, it does NOT disable
     // glob interpretation — a path containing `*`, `?`, or `[…]` would
     // otherwise match (and destructively revert/unstage) sibling files. The
@@ -1096,24 +1102,23 @@ export class GitService {
       if (restored && own.length === 0) {
         await this.assertParentsNotStaged(repoRoot, parents);
       }
-      // Also before a deletion, but not of a rename's new name: whether that is
-      // the old one in another case is known, and `revertFileToRef` handles it.
-      if (p === oldPath || oldPath === undefined) {
-        // The index finds a tracked file; the disk also finds an untracked one.
-        const others = (await this.indexEntries(repoRoot, [`:(icase,literal)${p}`])).map(
-          (e) => e.path,
+      // The index finds a tracked file; the disk also finds an untracked one.
+      const others = (await this.indexEntries(repoRoot, [`:(icase,literal)${p}`])).map(
+        (e) => e.path,
+      );
+      if (restored && own.length === 0 && onDisk && !madeWay) {
+        others.push(await nameOnDisk(repoRoot, p));
+      }
+      // The two names of a case-only rename are one file, as they should be.
+      const alias = others.find(
+        (o) => ![p, relPath, oldPath].includes(o) && isCaseAlias(repoRoot, o, p),
+      );
+      if (alias !== undefined) {
+        throw new Error(
+          `"${p}" and "${alias}" are the same file on this disk, so reverting one would overwrite the other.${
+            own.length === 0 ? ` Revert or move "${alias}" first.` : ''
+          }`,
         );
-        if (restored && own.length === 0 && onDisk && !madeWay) others.push(await nameOnDisk(repoRoot, p));
-        const alias = others.find(
-          (o) => o !== p && o !== relPath && isCaseAlias(repoRoot, o, p),
-        );
-        if (alias !== undefined) {
-          throw new Error(
-            `"${p}" and "${alias}" are the same file on this disk, so reverting one would overwrite the other.${
-              own.length === 0 ? ` Revert or move "${alias}" first.` : ''
-            }`,
-          );
-        }
       }
       // Anything but the target's version, once and without a merge conflict.
       const differs = own.some(
