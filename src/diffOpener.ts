@@ -52,12 +52,24 @@ export class DiffOpener {
       return undefined;
     }
     const alias = workspaceAlias(repoRoot, fileUri);
-    const right = alias ? vscode.Uri.file(path.join(alias, workingPath)) : fileUri;
+    // Remap only paths from outside the workspace (the sidebar's, built from the
+    // physical root). A URI already under a workspace folder is the one Explorer
+    // uses; rebuilding it would resolve directory symlinks inside the repo and
+    // open the same file under a second URI.
+    const right =
+      alias && !vscode.workspace.getWorkspaceFolder(fileUri)
+        ? vscode.Uri.file(path.join(alias, workingPath))
+        : fileUri;
+    // Same path on both sides, unless the file had another name at the target.
+    const displayPath =
+      alias && relPath !== workingPath
+        ? vscode.Uri.file(path.join(alias, relPath)).path
+        : right.path;
     const left = encodeGitdiffUri({
       ref: sha,
       repoRoot,
       relPath,
-      ...(alias ? { displayPath: vscode.Uri.file(path.join(alias, relPath)).path } : {}),
+      ...(alias ? { displayPath } : {}),
       ...(picked.branch ? { branch: picked.branch } : {}),
     });
     const fileName = path.basename(fileUri.fsPath);
