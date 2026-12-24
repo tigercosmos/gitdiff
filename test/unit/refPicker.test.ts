@@ -11,7 +11,9 @@ Module._resolveFilename = function (request: string, ...rest: unknown[]) {
 };
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { buildTargetChoiceItems, choiceRowKey } = require('../../src/refPicker');
+const { buildTargetChoiceItems, choiceRowKey, RefPicker } = require('../../src/refPicker');
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const stub = require('./_vscode-stub-full');
 
 describe('buildTargetChoiceItems', () => {
   it('offers only Branch…/Commit… when nothing is typed', () => {
@@ -201,5 +203,44 @@ describe('choiceRowKey', () => {
     const items = buildTargetChoiceItems('v1', commits, found);
     const keys = items.map((i: any) => choiceRowKey(i));
     assert.deepStrictEqual(keys, ['typed:v1', 'default', 'choice:branch', 'choice:commit', undefined, `ref:${'a'.repeat(40)}`]);
+  });
+});
+
+describe('commit picker "Enter SHA…"', () => {
+  it('returns the entered commit although the input box hides the picker', async () => {
+    const full = 'd'.repeat(40);
+    let accept!: () => void;
+    let hide!: () => void;
+    const qp: any = {
+      value: '',
+      items: [],
+      onDidChangeValue: () => undefined,
+      onDidAccept: (cb: () => void) => (accept = cb),
+      onDidHide: (cb: () => void) => (hide = cb),
+      show: () => undefined,
+      hide: () => hide(),
+      dispose: () => undefined,
+    };
+    stub.window.createQuickPick = () => qp;
+    stub.window.showInputBox = async () => {
+      hide(); // VS Code shows one quick input at a time.
+      return 'dddd';
+    };
+    try {
+      const git = {
+        repoRoot: async () => '/repo',
+        relPath: () => 'a.ts',
+        listCommits: async () => [],
+        verifyRef: async () => full,
+      };
+      const picked = new RefPicker(git).pickCommit(stub.Uri.file('/repo/a.ts'));
+      await new Promise((r) => setImmediate(r));
+      qp.activeItems = [qp.items.find((i: any) => i.action === 'enter-sha')];
+      accept();
+      assert.strictEqual((await picked)?.ref, full);
+    } finally {
+      delete stub.window.createQuickPick;
+      delete stub.window.showInputBox;
+    }
   });
 });

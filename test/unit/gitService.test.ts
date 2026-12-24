@@ -508,17 +508,140 @@ describe('GitService', function () {
     assert.strictEqual(fs.readFileSync(path.join(wt, 'a1.txt'), 'utf8'), 'committed\n');
   });
 
-  it('revertFileToRef removes a directory-shaped untracked entry absent from the ref', async () => {
+  it('revertFileToRef refuses to delete a nested repository listed as one row', async () => {
     const wt = makeRepo();
     fs.writeFileSync(path.join(wt, 'seed.txt'), 'seed\n');
     commit(wt, 'baseline');
-    // A directory git would surface as a single changed/untracked path (the
-    // shape an embedded repo / added gitlink takes). fs.rm must recurse.
-    fs.mkdirSync(path.join(wt, 'vendor'));
-    fs.writeFileSync(path.join(wt, 'vendor', 'inner.txt'), 'x\n');
+    const nested = path.join(wt, 'vendor');
+    fs.mkdirSync(nested);
+    git(nested, ['init', '-q']);
+    fs.writeFileSync(path.join(nested, 'inner.txt'), 'local work\n');
+    assert.deepStrictEqual(await svc.listUntrackedPaths(wt), ['vendor/']);
 
-    await svc.revertFileToRef(wt, 'HEAD', 'vendor');
-    assert.ok(!fs.existsSync(path.join(wt, 'vendor')), 'directory entry should be removed');
+    await assert.rejects(svc.revertFileToRef(wt, 'HEAD', 'vendor/'), /is a folder/);
+    assert.strictEqual(fs.readFileSync(path.join(nested, 'inner.txt'), 'utf8'), 'local work\n');
+  });
+
+  it('revertFileToRef refuses when a folder has taken the name of a tracked file', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'tracked\n');
+    commit(wt, 'baseline');
+    fs.unlinkSync(path.join(wt, 'a.txt'));
+    fs.mkdirSync(path.join(wt, 'a.txt'));
+    fs.writeFileSync(path.join(wt, 'a.txt', 'work'), 'local work\n');
+
+    // `git checkout` alone would silently replace the folder with the file.
+    await assert.rejects(svc.revertFileToRef(wt, 'HEAD', 'a.txt'), /is a folder/);
+    assert.strictEqual(fs.readFileSync(path.join(wt, 'a.txt', 'work'), 'utf8'), 'local work\n');
+  });
+
+  it('revertFileToRef of a rename refuses to overwrite a new file at the old name', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'old.txt'), 'line1\nline2\nline3\n');
+    commit(wt, 'baseline');
+    git(wt, ['mv', 'old.txt', 'new.txt']);
+    fs.writeFileSync(path.join(wt, 'old.txt'), 'unrelated work\n');
+
+    await assert.rejects(svc.revertFileToRef(wt, 'HEAD', 'new.txt', 'old.txt'), /old\.txt/);
+    assert.strictEqual(fs.readFileSync(path.join(wt, 'old.txt'), 'utf8'), 'unrelated work\n');
+    assert.ok(fs.existsSync(path.join(wt, 'new.txt')), 'the renamed file must be untouched');
+  });
+
+  it('revertFileToRef of a rename refuses to discard a draft staged at the old name', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'old.txt'), 'line1\nline2\nline3\n');
+    commit(wt, 'baseline');
+    git(wt, ['mv', 'old.txt', 'new.txt']);
+    fs.writeFileSync(path.join(wt, 'old.txt'), 'staged draft\n');
+    git(wt, ['add', 'old.txt']);
+    fs.unlinkSync(path.join(wt, 'old.txt'));
+
+    await assert.rejects(svc.revertFileToRef(wt, 'HEAD', 'new.txt', 'old.txt'), /staged/);
+    const staged = execFileSync('git', ['show', ':old.txt'], { cwd: wt }).toString();
+    assert.strictEqual(staged, 'staged draft\n');
+  });
+
+  it('revertFileToRef reverts a rename whose deletion is not staged yet', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'old.txt'), 'line1\nline2\nline3\n');
+    commit(wt, 'baseline');
+    fs.renameSync(path.join(wt, 'old.txt'), path.join(wt, 'new.txt'));
+    git(wt, ['add', 'new.txt']);
+
+    await svc.revertFileToRef(wt, 'HEAD', 'new.txt', 'old.txt');
+    assert.strictEqual(fs.readFileSync(path.join(wt, 'old.txt'), 'utf8'), 'line1\nline2\nline3\n');
+    assert.ok(!fs.existsSync(path.join(wt, 'new.txt')));
+  });
+
+  it('revertFileToRef of a file added where the target has a folder deletes only the file', async () => {
+    const wt = makeRepo();
+    fs.mkdirSync(path.join(wt, 'd'));
+    fs.writeFileSync(path.join(wt, 'd', 'x'), 'x\n');
+    commit(wt, 'baseline');
+    fs.rmSync(path.join(wt, 'd'), { recursive: true });
+    fs.writeFileSync(path.join(wt, 'd'), 'a file\n');
+    git(wt, ['add', '-A']);
+
+    assert.strictEqual((await svc.showFileAtSha(wt, 'HEAD', 'd')).exists, false);
+    await svc.revertFileToRef(wt, 'HEAD', 'd');
+    assert.ok(!fs.existsSync(path.join(wt, 'd')), 'the folder must not come back with it');
+  });
+
+  it('revertFileToRef refuses when a parent folder has become a file', async () => {
+    const wt = makeRepo();
+    fs.mkdirSync(path.join(wt, 'foo'));
+    fs.writeFileSync(path.join(wt, 'foo', 'x'), 'line1\nline2\nline3\n');
+    commit(wt, 'baseline');
+    git(wt, ['mv', 'foo/x', 'moved']);
+    fs.rmSync(path.join(wt, 'foo'), { recursive: true, force: true });
+    fs.writeFileSync(path.join(wt, 'foo'), 'unrelated work\n');
+
+    // `git checkout` alone would silently replace the file with a folder.
+    await assert.rejects(svc.revertFileToRef(wt, 'HEAD', 'foo/x'), /"foo"/);
+    await assert.rejects(svc.revertFileToRef(wt, 'HEAD', 'moved', 'foo/x'), /"foo"/);
+    assert.strictEqual(fs.readFileSync(path.join(wt, 'foo'), 'utf8'), 'unrelated work\n');
+    assert.ok(fs.existsSync(path.join(wt, 'moved')));
+
+    // The deleted file still belongs to this repo, so its diff can open.
+    const repo = await svc.repoRoot(path.join(wt, 'foo', 'x'));
+    assert.strictEqual(fs.realpathSync.native(repo), fs.realpathSync.native(wt));
+  });
+
+  it('revertFileToRef explains a submodule instead of touching it', async () => {
+    const wt = makeRepo();
+    commit(wt, 'baseline');
+    const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wt }).toString().trim();
+    git(wt, ['update-index', '--add', '--cacheinfo', `160000,${sha},sub`]);
+    fs.mkdirSync(path.join(wt, 'sub'));
+    await assert.rejects(svc.revertFileToRef(wt, 'HEAD', 'sub'), /submodule/);
+    assert.ok(fs.existsSync(path.join(wt, 'sub')));
+  });
+
+  it('revertFileToRef refuses a name that did not decode as UTF-8', async () => {
+    const wt = makeRepo();
+    commit(wt, 'baseline');
+    fs.writeFileSync(path.join(wt, 'x\uFFFD.txt'), 'another file\n');
+    await assert.rejects(svc.revertFileToRef(wt, 'HEAD', 'x\uFFFD.txt'), /UTF-8/);
+    assert.ok(fs.existsSync(path.join(wt, 'x\uFFFD.txt')));
+  });
+
+  it('listCommits takes a path with glob characters literally', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'a[1].txt'), 'x\n');
+    commit(wt, 'literal');
+    fs.writeFileSync(path.join(wt, 'a1.txt'), 'x\n');
+    commit(wt, 'sibling');
+    const commits = await svc.listCommits(wt, 10, 'a[1].txt');
+    assert.deepStrictEqual(commits.map((c: any) => c.subject), ['literal']);
+  });
+
+  it('resolves repo and path for a file whose directory is gone', async () => {
+    const wt = makeRepo();
+    commit(wt, 'baseline');
+    const file = path.join(wt, 'gone', 'deeper', 'a.txt');
+    const repo = await svc.repoRoot(file);
+    assert.strictEqual(fs.realpathSync.native(repo), fs.realpathSync.native(wt));
+    assert.strictEqual(svc.relPath(fs.realpathSync.native(wt), file), 'gone/deeper/a.txt');
   });
 
   it('revertFileToRef of a rename restores the old name and removes the new one', async () => {

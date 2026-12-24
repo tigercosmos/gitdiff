@@ -1,20 +1,18 @@
+import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { GitService } from './gitService';
+import { EMPTY_TREE_SHA, GitService } from './gitService';
 import { GitShowProvider, GITDIFF_SCHEME } from './gitShowProvider';
 import { ActiveDiffTracker } from './activeDiffTracker';
 import { DiffOpener } from './diffOpener';
 import { multiDiffAvailable, planAllChanges, ChangeEntry } from './allChanges';
-import { RefPicker } from './refPicker';
+import { RefPicker, type PickedRef } from './refPicker';
 import { decodeGitdiffUri, encodeGitdiffUri } from './util/uri';
-import { workspaceUriMapper } from './util/workspacePath';
+import { samePath, workspaceUriMapper } from './util/workspacePath';
 import { ChangedFilesProvider, ChangedFile, VIEW_ID, filterFiles } from './changedFilesProvider';
 import { BlameHoverProvider } from './blameHoverProvider';
 import { CurrentLineBlameController } from './currentLineBlame';
 import { OPEN_COMMIT_DIFF_COMMAND } from './blameFormat';
-
-/** git's well-known empty-tree object; used as the "left" when a commit has no parent. */
-const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 export interface GitDiffExports {
   /** Internal — exposed only so integration tests can inspect filter state. */
@@ -37,6 +35,7 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
     context.workspaceState,
     context.extensionUri,
   );
+  const reopen: ReopenDeps = { opener, changedFiles };
   const syncHasTargetContext = (): void => {
     void vscode.commands.executeCommand(
       'setContext',
@@ -135,7 +134,9 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
         void vscode.window.showInformationMessage('No active GitDiff diff to refresh.');
         return;
       }
-      await refreshOrCloseUnsupported(git, provider, active.left, findTabForLeft(active.left), opener);
+      // The active tab itself: the same diff may be open in another group too.
+      const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+      await refreshOrCloseUnsupported(git, provider, active.left, tab, reopen);
     }),
     vscode.commands.registerCommand('gitdiff.changeTarget', async () => {
       const active = tracker.getActiveGitdiffPair();
@@ -143,7 +144,7 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
         void vscode.window.showInformationMessage('No active GitDiff diff.');
         return;
       }
-      await runCompareForUri(active.right, 'pick', picker, opener, changedFiles);
+      await runCompareForUri(workingFileUri(active), 'pick', picker, opener, changedFiles);
     }),
     // Refresh all open gitdiff: tabs when our config changes, since that may
     // alter what `git` resolves to (e.g., gitdiff.gitPath).
@@ -151,7 +152,7 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
       if (!e.affectsConfiguration('gitdiff')) return;
       await Promise.all(
         [...openGitdiffTabs()].map(({ uri, tab }) =>
-          refreshOrCloseUnsupported(git, provider, uri, tab, opener),
+          refreshOrCloseUnsupported(git, provider, uri, tab, reopen),
         ),
       );
       changedFiles.refresh();
@@ -167,30 +168,28 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
       void changedFiles.refresh();
     }),
     vscode.commands.registerCommand('gitdiff.changedFiles.setTarget', async () => {
-      const fileUri = pickAnyWorkspaceFileUri();
-      if (!fileUri) {
+      const candidates = workspaceRepoCandidates();
+      if (candidates.length === 0) {
         void vscode.window.showInformationMessage(
           'GitDiff: open a folder containing a git repository first.',
         );
         return;
       }
-      let repoRoot: string;
-      try {
-        repoRoot = await git.repoRoot(fileUri.fsPath);
-      } catch {
-        void vscode.window.showErrorMessage('GitDiff: Not a git repository.');
+      for (const fileUri of candidates) {
+        const repoRoot = await git.repoRoot(fileUri.fsPath).catch(() => undefined);
+        if (repoRoot === undefined) continue;
+        const picked = await picker.pickAny(fileUri);
+        if (picked) await changedFiles.setTarget(picked, repoRoot);
         return;
       }
-      const picked = await picker.pickAny(fileUri);
-      if (!picked) return;
-      await changedFiles.setTarget(picked, repoRoot);
+      void vscode.window.showErrorMessage('GitDiff: Not a git repository.');
     }),
     vscode.commands.registerCommand(
       'gitdiff.changedFiles.openFile',
       async (file: ChangedFile) => {
         const target = changedFiles.getCurrentTarget();
         if (!target) return;
-        await opener.open(vscode.Uri.file(file.absPath), target);
+        await opener.open(vscode.Uri.file(file.absPath), target, file.origPath ?? null);
       },
     ),
     // On by default; `gitdiff.openAllChanges.enabled` can hide it. The `when`
@@ -226,18 +225,18 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
         // opener — the same path a sidebar click takes, including for deleted
         // files (absent right side), so the tabs are tracked like any other.
         for (const entry of entries) {
-          await opener.open(vscode.Uri.file(entry.absPath), target, entry.left?.relPath);
+          await opener.open(vscode.Uri.file(entry.absPath), target, entry.left?.relPath ?? null);
         }
         return;
       }
       // Same guard as the single-file opener: binary / non-UTF-8 blobs at the
       // target get a placeholder from the content provider, which would make
       // for a misleading diff, so leave them out and say so.
-      const supported = await dropUnsupportedAtTarget(git, entries);
+      const supported = await dropUnsupported(git, entries);
       const skipped = entries.length - supported.length;
       if (skipped > 0) {
         void vscode.window.showWarningMessage(
-          `GitDiff: skipped ${skipped} binary or non-UTF-8 file${skipped === 1 ? '' : 's'} at ${target.display}.`,
+          `GitDiff: skipped ${skipped} file${skipped === 1 ? '' : 's'} that cannot be compared with ${target.display} (binary, not UTF-8, symbolic link or folder).`,
         );
       }
       if (supported.length === 0) return;
@@ -264,11 +263,11 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
     }),
     vscode.commands.registerCommand(
       'gitdiff.changedFiles.revertFile',
-      async (file?: ChangedFile) => {
+      async (arg?: ChangedFile) => {
         // The webview always passes a ChangedFile, but the command is also
         // reachable from the Command Palette / a keybinding with no argument —
         // no-op rather than throwing on `file.relPath`.
-        if (!file || typeof file.relPath !== 'string') {
+        if (!arg || typeof arg.relPath !== 'string') {
           void vscode.window.showInformationMessage(
             'GitDiff: use the ↺ button on a file in the Changed Files view to revert it.',
           );
@@ -277,13 +276,38 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
         const target = changedFiles.getCurrentTarget();
         const repoRoot = changedFiles.getCurrentRepoRoot();
         if (!target || !repoRoot) return;
-        const name = file.relPath.split('/').pop() ?? file.relPath;
+        // Act on the row in the current list, never on the caller's copy: that
+        // may come from another repo or target, or name a path git resolves to
+        // a different file.
+        const findRow = (): ChangedFile | undefined =>
+          changedFiles
+            .getAllFiles()
+            .find((f) => f.relPath === arg.relPath && f.absPath === arg.absPath);
+        const file = findRow();
+        if (!file) {
+          void vscode.window.showWarningMessage(
+            `GitDiff: ${arg.relPath} is not in the Changed Files list. Refresh the view and try again.`,
+          );
+          return;
+        }
         const choice = await vscode.window.showWarningMessage(
-          `Revert "${name}" to ${target.display}? This discards your working-tree changes to this file.`,
+          await revertPrompt(file, target),
           { modal: true },
           'Revert',
         );
         if (choice !== 'Revert') return;
+        const now = findRow();
+        if (
+          changedFiles.getCurrentTarget()?.ref !== target.ref ||
+          changedFiles.getCurrentRepoRoot() !== repoRoot ||
+          now?.status !== file.status ||
+          now.origPath !== file.origPath
+        ) {
+          void vscode.window.showWarningMessage(
+            `GitDiff: ${file.relPath} was not reverted, because the Changed Files list changed in the meantime.`,
+          );
+          return;
+        }
         try {
           // Revert to the pinned `target.ref` deliberately — NOT a re-resolved
           // branch tip. The sidebar's file list and every diff it opens are
@@ -340,6 +364,28 @@ export async function deactivate(): Promise<void> {
   if (toClose.length > 0) {
     await vscode.window.tabGroups.close(toClose);
   }
+}
+
+/** Say exactly what a revert discards, and which commit it goes back to. */
+async function revertPrompt(file: ChangedFile, target: PickedRef): Promise<string> {
+  const to = target.ref.startsWith(target.display)
+    ? target.display
+    : `${target.display} (${target.ref.slice(0, 8)})`;
+  if (file.status === 'R' && file.origPath) {
+    return `Revert the rename of "${file.origPath}" to "${file.relPath}"? This restores "${file.origPath}" from ${to} and deletes "${file.relPath}", with all its staged and unstaged changes.`;
+  }
+  if (file.status === 'A' || file.status === 'C' || file.status === '?') {
+    return `Revert "${file.relPath}" to ${to}? The file does not exist there, so this deletes it, with all its staged and unstaged changes.`;
+  }
+  // Look for the file itself: an ignored copy may have taken its place.
+  const onDisk = await fs.promises.lstat(file.absPath).then(
+    () => true,
+    () => false,
+  );
+  if (file.status === 'D' && !onDisk) {
+    return `Revert "${file.relPath}" to ${to}? This brings the deleted file back.`;
+  }
+  return `Revert "${file.relPath}" to ${to}? This discards all your staged and unstaged changes to this file.`;
 }
 
 type Mode = 'branch' | 'commit' | 'pick';
@@ -417,6 +463,44 @@ export function pickAnyWorkspaceFileUri(): vscode.Uri | undefined {
   return folderUri;
 }
 
+/**
+ * Paths to look for a repo at, best first: in a multi-root window the first
+ * folder need not be a git repository.
+ */
+function workspaceRepoCandidates(): vscode.Uri[] {
+  const first = pickAnyWorkspaceFileUri();
+  const folders = (vscode.workspace.workspaceFolders ?? [])
+    .map((f) => f.uri)
+    .filter((u) => u.scheme === 'file');
+  return first ? [first, ...folders] : folders;
+}
+
+/**
+ * The working-tree file a diff is about. For a deleted file the right side is
+ * an empty `gitdiff:` document, so rebuild the path from the left.
+ */
+function workingFileUri(pair: { left: vscode.Uri; right: vscode.Uri }): vscode.Uri {
+  if (pair.right.scheme !== GITDIFF_SCHEME) return pair.right;
+  try {
+    if (decodeGitdiffUri(pair.right).ref !== EMPTY_TREE_SHA) return pair.right;
+    const { repoRoot, relPath, workingPath } = decodeGitdiffUri(pair.left);
+    return vscode.Uri.file(path.join(repoRoot, workingPath ?? relPath));
+  } catch {
+    return pair.right;
+  }
+}
+
+/** Whether the file was deleted, or recreated, since the diff was opened. */
+async function workingSideChanged(right: vscode.Uri, fileUri: vscode.Uri): Promise<boolean> {
+  const open = vscode.workspace.textDocuments.find((d) => d.uri.toString() === right.toString());
+  if (open?.isDirty) return false;
+  const onDisk = await fs.promises.lstat(fileUri.fsPath).then(
+    () => true,
+    () => false,
+  );
+  return onDisk !== (right.scheme === 'file');
+}
+
 function* openGitdiffTabs(): Generator<{ uri: vscode.Uri; tab: vscode.Tab }> {
   for (const group of vscode.window.tabGroups.all) {
     for (const tab of group.tabs) {
@@ -457,8 +541,12 @@ function openGitdiffMultiDiffTabs(): vscode.Tab[] {
 /** Max parallel `git show` probes when preflighting the multi-file diff. */
 const PREFLIGHT_CONCURRENCY = 8;
 
-/** Drop entries whose target-side blob is binary or not UTF-8 (order kept). */
-async function dropUnsupportedAtTarget(
+/**
+ * Drop entries the diff editor can't compare (order kept): a target-side blob
+ * that is binary or not UTF-8, or a working side that is a symbolic link (the
+ * editor would open the file it points to) or a folder.
+ */
+async function dropUnsupported(
   git: GitService,
   entries: readonly ChangeEntry[],
 ): Promise<ChangeEntry[]> {
@@ -467,7 +555,14 @@ async function dropUnsupportedAtTarget(
   async function worker(): Promise<void> {
     while (next < entries.length) {
       const i = next++;
-      const left = entries[i].left;
+      const { left, hasRight, absPath } = entries[i];
+      if (hasRight) {
+        const st = await fs.promises.lstat(absPath).catch(() => undefined);
+        if (st?.isSymbolicLink() || st?.isDirectory()) {
+          keep[i] = false;
+          continue;
+        }
+      }
       if (!left) continue;
       try {
         const show = await git.showFileAtSha(left.repoRoot, left.ref, left.relPath);
@@ -481,11 +576,9 @@ async function dropUnsupportedAtTarget(
   return entries.filter((_, i) => keep[i]);
 }
 
-function findTabForLeft(left: vscode.Uri): vscode.Tab | undefined {
-  for (const { uri, tab } of openGitdiffTabs()) {
-    if (uri.toString() === left.toString()) return tab;
-  }
-  return undefined;
+interface ReopenDeps {
+  opener: DiffOpener;
+  changedFiles: ChangedFilesProvider;
 }
 
 /**
@@ -493,6 +586,8 @@ function findTabForLeft(left: vscode.Uri): vscode.Tab | undefined {
  *  - If the URI carries a `branch`, re-resolve it to the current tip SHA.
  *    If the SHA changed, close the old diff and open a new one against the
  *    new tip. (Keeps "Compare with Branch main" tracking main as it advances.)
+ *    The sidebar follows if it is on the same branch: Revert goes to the
+ *    sidebar's commit, which must be the one the diff shows.
  *  - If the resolved blob is binary/non-UTF-8, close with a warning rather
  *    than show misleading placeholder content.
  *  - Otherwise, fire onDidChange for the existing URI.
@@ -502,7 +597,7 @@ async function refreshOrCloseUnsupported(
   provider: GitShowProvider,
   uri: vscode.Uri,
   tab: vscode.Tab | undefined,
-  opener?: DiffOpener,
+  reopen?: ReopenDeps,
 ): Promise<void> {
   let parts: ReturnType<typeof decodeGitdiffUri>;
   try {
@@ -511,6 +606,7 @@ async function refreshOrCloseUnsupported(
     return;
   }
 
+  const sidebarBefore = reopen?.changedFiles.getCurrentTarget();
   let effectiveSha = parts.ref;
   let branchAdvanced = false;
   if (parts.branch) {
@@ -522,6 +618,43 @@ async function refreshOrCloseUnsupported(
       }
     } catch {
       // Branch was deleted or renamed; leave SHA pinned.
+    }
+  }
+
+  // Re-open rather than re-render when the diff itself is out of date: the
+  // branch has moved, or the working file has been deleted or has come back.
+  // Not for a commit's own diff, whose modified side is no working-tree file.
+  const input = tab?.input;
+  if (tab && reopen && input instanceof vscode.TabInputTextDiff) {
+    const fileUri = workingFileUri({ left: uri, right: input.modified });
+    if (
+      fileUri.scheme === 'file' &&
+      (branchAdvanced || (await workingSideChanged(input.modified, fileUri)))
+    ) {
+      const picked = {
+        ref: effectiveSha,
+        display: parts.branch ?? parts.ref.slice(0, 8),
+        ...(parts.branch ? { branch: parts.branch } : {}),
+      };
+      await vscode.window.tabGroups.close(tab);
+      // Let the opener work out the old name again: the one in the URI belongs
+      // to the commit the diff was opened against.
+      const opened = await reopen.opener.open(fileUri, picked);
+      const { changedFiles } = reopen;
+      const sidebarRoot = changedFiles.getCurrentRepoRoot();
+      if (
+        opened !== undefined &&
+        branchAdvanced &&
+        sidebarBefore?.branch === parts.branch &&
+        // Unless the sidebar has moved meanwhile, perhaps past this commit.
+        changedFiles.getCurrentTarget()?.ref === sidebarBefore?.ref &&
+        sidebarBefore?.ref !== effectiveSha &&
+        sidebarRoot !== undefined &&
+        samePath(sidebarRoot, parts.repoRoot)
+      ) {
+        await changedFiles.setTarget(picked, parts.repoRoot);
+      }
+      return;
     }
   }
 
@@ -544,22 +677,6 @@ async function refreshOrCloseUnsupported(
       await vscode.window.tabGroups.close(tab);
     }
     return;
-  }
-
-  if (branchAdvanced && tab && opener) {
-    // The diff was tracking a branch that has moved — re-open against the
-    // new tip and close the old tab. If the modified side isn't a file: URI
-    // for some reason, fall back to a plain refresh.
-    const input = tab.input;
-    if (input instanceof vscode.TabInputTextDiff && input.modified.scheme === 'file') {
-      await vscode.window.tabGroups.close(tab);
-      await opener.open(input.modified, {
-        ref: effectiveSha,
-        display: parts.branch!,
-        branch: parts.branch,
-      });
-      return;
-    }
   }
 
   void exists; // currently unused; kept for future title updates.

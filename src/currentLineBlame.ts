@@ -1,3 +1,4 @@
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { ActiveDiffTracker } from './activeDiffTracker';
 import { BlameInfo, GitService } from './gitService';
@@ -5,7 +6,8 @@ import { GITDIFF_SCHEME } from './gitShowProvider';
 import { decodeGitdiffUri } from './util/uri';
 import { formatInlineBlame, renderBlameMarkdown } from './blameFormat';
 import { buildBlameLinks } from './blameHoverProvider';
-import { parseRemoteWebBase, RemoteWeb } from './util/gitRemote';
+import { contains } from './util/workspacePath';
+import { RemoteWebCache } from './remoteWebCache';
 
 /** The inline blame annotation applied to one editor line. */
 export interface RenderedAnnotation {
@@ -51,7 +53,7 @@ export class CurrentLineBlameController implements vscode.Disposable {
   // fsPath -> resolved repo location, or null when the path is outside any repo
   // (cached so a non-repo file isn't probed on every cursor move).
   private readonly pathCache = new Map<string, { repoRoot: string; relPath: string } | null>();
-  private readonly remoteCache = new Map<string, Promise<RemoteWeb | undefined>>();
+  private readonly remotes: RemoteWebCache;
 
   /**
    * Blame results keyed by (target, line). Walking a file with j/k re-blames
@@ -79,6 +81,7 @@ export class CurrentLineBlameController implements vscode.Disposable {
     private readonly git: GitService,
     private readonly tracker: ActiveDiffTracker,
   ) {
+    this.remotes = new RemoteWebCache(git);
     this.decorationType = vscode.window.createTextEditorDecorationType({
       rangeBehavior: vscode.DecorationRangeBehavior.ClosedOpen,
       after: {
@@ -120,12 +123,14 @@ export class CurrentLineBlameController implements vscode.Disposable {
   }
 
   dispose(): void {
+    // Abandon in-flight blame: it must not paint with a disposed decoration.
+    this.seq++;
     if (this.timer) clearTimeout(this.timer);
     this.decorationType.dispose();
     for (const d of this.disposables) d.dispose();
     this.disposables.length = 0;
     this.pathCache.clear();
-    this.remoteCache.clear();
+    this.remotes.clear();
     this.blameCache.clear();
   }
 
@@ -204,7 +209,7 @@ export class CurrentLineBlameController implements vscode.Disposable {
     let hoverMessage: vscode.MarkdownString | undefined;
     if (!target.diffPane) {
       const links = await buildBlameLinks(info, target.repoRoot, target.relPath, (root) =>
-        this.remote(root),
+        this.remotes.get(root),
       );
       if (seq !== this.seq) return;
       hoverMessage = renderBlameMarkdown(info, links);
@@ -285,8 +290,8 @@ export class CurrentLineBlameController implements vscode.Disposable {
     const active = this.tracker.getActiveGitdiffPair();
     if (active && active.right.toString() === document.uri.toString()) {
       try {
-        const { repoRoot, relPath } = decodeGitdiffUri(active.left);
-        return { repoRoot, relPath, contents: document.getText(), diffPane: true };
+        const { repoRoot, relPath, workingPath } = decodeGitdiffUri(active.left);
+        return { repoRoot, relPath: workingPath ?? relPath, contents: document.getText(), diffPane: true };
       } catch {
         // fall through to plain-file resolution
       }
@@ -312,8 +317,8 @@ export class CurrentLineBlameController implements vscode.Disposable {
     try {
       const repoRoot = await this.git.repoRoot(fsPath);
       const relPath = this.git.relPath(repoRoot, fsPath);
-      // A path resolving outside the repo (leading "..") isn't blameable here.
-      loc = relPath && !relPath.startsWith('..') ? { repoRoot, relPath } : null;
+      // A path resolving outside the repo isn't blameable here.
+      loc = relPath && contains(repoRoot, path.join(repoRoot, relPath)) ? { repoRoot, relPath } : null;
     } catch {
       loc = null;
     }
@@ -325,18 +330,6 @@ export class CurrentLineBlameController implements vscode.Disposable {
     }
     this.pathCache.set(fsPath, loc);
     return loc ?? undefined;
-  }
-
-  private remote(repoRoot: string): Promise<RemoteWeb | undefined> {
-    let cached = this.remoteCache.get(repoRoot);
-    if (!cached) {
-      cached = Promise.resolve()
-        .then(() => this.git.remoteUrl(repoRoot))
-        .then((url) => (url ? parseRemoteWebBase(url) : undefined))
-        .catch(() => undefined);
-      this.remoteCache.set(repoRoot, cached);
-    }
-    return cached;
   }
 }
 

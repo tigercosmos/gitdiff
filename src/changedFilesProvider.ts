@@ -6,7 +6,8 @@ import { GitService, type LineCounts } from './gitService';
 import { hasNulInSniff } from './util/encoding';
 import { compilePatterns } from './util/glob';
 import { compileSearch } from './util/search';
-import { canonicalize, contains } from './util/workspacePath';
+import { RegexScanner } from './util/regexScan';
+import { canonicalize, contains, samePath } from './util/workspacePath';
 import type { PickedRef } from './refPicker';
 
 export type ChangeStatus = 'M' | 'A' | 'D' | 'R' | 'C' | 'T' | 'U' | '?';
@@ -177,6 +178,9 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
    */
   private listSeq = 0;
   private filterSeq = 0;
+  /** Stops the filter run in flight, including its search worker. */
+  private filterAbort: AbortController | undefined;
+  private disposed = false;
   private viewSubs: vscode.Disposable[] = [];
   /** Watchers on the target repo's gitdir; recreated on every target change. */
   private gitWatchers: vscode.Disposable[] = [];
@@ -217,6 +221,10 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
   }
 
   dispose(): void {
+    // Abandon in-flight work, so it can't install watchers or post afterwards.
+    this.disposed = true;
+    this.invalidate();
+    this.gitWatcherSeq++;
     if (this.autoRefreshTimer) clearTimeout(this.autoRefreshTimer);
     this.saveSub.dispose();
     for (const d of this.gitWatchers.splice(0)) d.dispose();
@@ -303,7 +311,11 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
     // attaches are not redelivered.
     this.viewSubs.push(
       view.webview.onDidReceiveMessage((msg) => {
-        void this.onMessage(msg);
+        this.onMessage(msg).catch((err) => {
+          void vscode.window.showErrorMessage(
+            `GitDiff: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
       }),
       view.onDidDispose(() => {
         this.view = undefined;
@@ -406,7 +418,7 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
 
   /** Active file's relPath only when it belongs to the current target's repo. */
   private effectiveActiveRelPath(): string | undefined {
-    return this.activeFile && this.activeFile.repoRoot === this.target?.repoRoot
+    return this.activeFile && this.target && samePath(this.activeFile.repoRoot, this.target.repoRoot)
       ? this.activeFile.relPath
       : undefined;
   }
@@ -414,13 +426,16 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
   async setTarget(picked: PickedRef, repoRoot: string): Promise<void> {
     this.invalidate();
     this.files = [];
-    this.target = {
+    const target: PersistedTarget = {
       ref: picked.ref,
       display: picked.display,
       repoRoot,
       ...(picked.branch ? { branch: picked.branch } : {}),
     };
-    await this.workspaceState.update(STATE_KEY, this.target);
+    this.target = target;
+    await this.workspaceState.update(STATE_KEY, target);
+    // A later setTarget/clearTarget does the rest for its own target.
+    if (this.disposed || this.target !== target) return;
     this._onDidChangeTarget.fire();
     void this.installGitWatcher();
     await this.refresh();
@@ -430,6 +445,7 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
     this.invalidate();
     this.target = undefined;
     await this.workspaceState.update(STATE_KEY, undefined);
+    if (this.disposed || this.target !== undefined) return;
     this._onDidChangeTarget.fire();
     void this.installGitWatcher();
     this.files = [];
@@ -477,26 +493,60 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
       ]);
       if (token !== this.listSeq) return;
       const exclude = computeWorktreeExclusion(repoRoot, worktrees);
-      const seen = new Set<string>();
+      const seen = new Map<string, ChangedFile>();
+      const renamedFrom = new Set<string>();
       const out: ChangedFile[] = [];
       for (const entry of tracked) {
         if (seen.has(entry.relPath)) continue;
-        seen.add(entry.relPath);
-        const abs = path.join(repoRoot, entry.relPath);
-        if (isInsideAny(abs, exclude)) continue;
-        out.push({ ...entry, absPath: abs });
+        const file: ChangedFile = { ...entry, absPath: path.join(repoRoot, entry.relPath) };
+        seen.set(entry.relPath, file);
+        if (entry.status === 'R' && entry.origPath) renamedFrom.add(entry.origPath);
+        if (isInsideAny(file.absPath, exclude)) continue;
+        out.push(file);
       }
+      const recreated = new Set<string>();
       for (const rel of untracked) {
-        if (seen.has(rel)) continue;
-        seen.add(rel);
+        const listed = seen.get(rel);
+        if (listed) {
+          // Removed from the index but on disk again: not a deletion.
+          if (listed.status === 'D') {
+            listed.status = 'M';
+            recreated.add(rel);
+          }
+          continue;
+        }
         const abs = path.join(repoRoot, rel);
         if (isInsideAny(abs, exclude)) continue;
-        out.push({ relPath: rel, absPath: abs, status: '?' });
+        // A new file under a name that a rename left free exists at the target.
+        out.push({ relPath: rel, absPath: abs, status: renamedFrom.has(rel) ? 'M' : '?' });
       }
+      // `ls-files` leaves ignored files out, so look for those on disk. A name
+      // that differs from another row only in case is not one of them: that is
+      // a case-only rename on a case-insensitive filesystem.
+      const lower = new Map<string, number>();
+      for (const f of out) {
+        const key = f.relPath.toLowerCase();
+        lower.set(key, (lower.get(key) ?? 0) + 1);
+      }
+      await mapPool(
+        out.filter((f) => f.status === 'D' && lower.get(f.relPath.toLowerCase()) === 1),
+        CONTENT_SCAN_CONCURRENCY,
+        async (f) => {
+          const st = await fs.promises.lstat(f.absPath).catch(() => undefined);
+          if (!st || st.isDirectory()) return;
+          f.status = 'M';
+          recreated.add(f.relPath);
+        },
+        () => token !== this.listSeq,
+      );
+      if (token !== this.listSeq) return;
       out.sort(byRelPath);
       if (withCounts) {
         const byPath = new Map((numstat ?? []).map((n) => [n.relPath, n.counts]));
-        for (const f of out) f.counts = byPath.get(f.relPath);
+        for (const f of out) {
+          // git counts a recreated file as fully deleted; leave it unknown.
+          if (!recreated.has(f.relPath)) f.counts = byPath.get(f.relPath);
+        }
         // git diff does not see untracked files: count their lines here.
         const untrackedFiles = out.filter((f) => f.status === '?');
         await mapPool(
@@ -607,8 +657,11 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
    */
   private async applyFilter(): Promise<void> {
     const token = ++this.filterSeq;
+    this.filterAbort?.abort();
+    const { signal } = (this.filterAbort = new AbortController());
     const result = await filterFiles(this.files, this.filter, {
       isCancelled: () => token !== this.filterSeq,
+      signal,
     });
     if (token !== this.filterSeq) return;
     this.post({
@@ -624,6 +677,7 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
     // Bump filterSeq too — any in-flight filter run is operating on a list
     // that's about to be replaced, so its result would be meaningless.
     this.filterSeq++;
+    this.filterAbort?.abort();
     return ++this.listSeq;
   }
 
@@ -749,6 +803,8 @@ interface FilterResult {
 
 export interface FilterOptions {
   isCancelled?: () => boolean;
+  /** Stops a search at once, without waiting for the file being tested. */
+  signal?: AbortSignal;
 }
 
 /** Max parallel `readFile` operations during a content search. */
@@ -782,8 +838,18 @@ export async function filterFiles(
   }
 
   const regex = compiled.regex;
-  const isCancelled = options.isCancelled ?? (() => false);
+  const { signal } = options;
+  const isCancelled = (): boolean => signal?.aborted || (options.isCancelled?.() ?? false);
   const matched: ChangedFile[] = [];
+  // Only a user's own pattern can backtrack badly; escaped text cannot.
+  let scanner: RegexScanner | undefined;
+  try {
+    scanner = filter.useRegex ? new RegexScanner(regex) : undefined;
+  } catch (err) {
+    return { files: pathOk, error: err instanceof Error ? err.message : String(err) };
+  }
+  const stop = (): void => scanner?.dispose();
+  signal?.addEventListener('abort', stop, { once: true });
   // Each file yields cancellation checkpoints between its awaits, so a
   // superseded scan stops quickly instead of running to completion.
   await mapPool(
@@ -797,13 +863,18 @@ export async function filterFiles(
         if (isCancelled()) return;
         const content = await fs.promises.readFile(f.absPath, 'utf8');
         if (isCancelled()) return;
-        if (regex.test(content)) matched.push(f);
+        if (scanner ? await scanner.test(content) : regex.test(content)) matched.push(f);
       } catch {
-        // Permission denied, symlink to non-existent target, etc.
+        // Permission denied, symlink to non-existent target, etc. A failure of
+        // the scanner itself is reported below.
       }
     },
-    isCancelled,
+    () => scanner?.failure !== undefined || isCancelled(),
   );
+  const failure = scanner?.failure;
+  signal?.removeEventListener('abort', stop);
+  scanner?.dispose();
+  if (failure && !isCancelled()) return { files: pathOk, error: failure.message };
   matched.sort(byRelPath);
   return { files: matched };
 }

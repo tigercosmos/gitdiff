@@ -369,6 +369,7 @@ function runCommitQuickPick(
     let commits: CommitInfo[] = [];
     let limit = initialLimit;
     let done = false;
+    let enteringSha = false;
 
     const finish = (result: PickedRef | undefined) => {
       if (done) return;
@@ -443,6 +444,8 @@ function runCommitQuickPick(
       }
 
       if (picked.action === 'enter-sha') {
+        // Opening the input box hides this picker; that is not a cancellation.
+        enteringSha = true;
         const input = await vscode.window.showInputBox({
           title: 'Compare with Commit',
           prompt: 'Enter a commit SHA (or any revision recognised by git)',
@@ -490,7 +493,7 @@ function runCommitQuickPick(
     });
 
     qp.onDidHide(() => {
-      finish(undefined);
+      if (!enteringSha) finish(undefined);
     });
 
     qp.show();
