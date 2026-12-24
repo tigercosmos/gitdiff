@@ -85,6 +85,48 @@ describe('changedFiles provider (e2e)', function () {
     }
   });
 
+  it('opens workspace paths, not physical ones, when a symlink leads to the repo', async function () {
+    const api = await getApi();
+    const root = makeRepo();
+    fs.mkdirSync(path.join(root, 'pkg'));
+    fs.writeFileSync(path.join(root, 'pkg', 'a.ts'), 'export const a = 1;\n');
+    commit(root, 'baseline');
+    fs.writeFileSync(path.join(root, 'pkg', 'a.ts'), 'export const a = 2;\n');
+    const link = `${root}-link`;
+    try {
+      fs.symlinkSync(path.join(root, 'pkg'), link, 'junction');
+    } catch {
+      this.skip();
+    }
+    const headFull = git(root, ['rev-parse', 'HEAD']).trim();
+    // Replace getWorkspaceFolder/workspaceFolders rather than adding a folder:
+    // changing the first folder restarts the extension host mid-test.
+    const folder = { uri: vscode.Uri.file(link), name: 'link', index: 0 };
+    const own = Object.getOwnPropertyDescriptor(vscode.workspace, 'workspaceFolders');
+    if (!own?.configurable) this.skip();
+    Object.defineProperty(vscode.workspace, 'workspaceFolders', { configurable: true, get: () => [folder] });
+    try {
+      const shown = vscode.Uri.file(path.join(link, 'a.ts')).toString();
+      await api.changedFiles.setTarget({ ref: headFull, display: 'HEAD' }, realRepoPath(root));
+      await settle(50);
+      const [file] = api.changedFiles.getAllFiles();
+      await vscode.commands.executeCommand('gitdiff.changedFiles.openFile', file);
+      await settle(200);
+      const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input as vscode.TabInputTextDiff;
+      assert.strictEqual(input.modified.toString(), shown);
+
+      await vscode.commands.executeCommand('gitdiff.changedFiles.openAll');
+      await settle(200);
+      const multi = vscode.window.tabGroups.activeTabGroup.activeTab?.input as unknown as {
+        textDiffs?: { modified: vscode.Uri }[];
+      };
+      assert.deepStrictEqual(multi.textDiffs?.map((d) => d.modified.toString()), [shown]);
+    } finally {
+      Object.defineProperty(vscode.workspace, 'workspaceFolders', own!);
+      await api.changedFiles.clearTarget();
+    }
+  });
+
   it('clears a multi-file diff tab that holds only one-sided entries', async () => {
     const api = await getApi();
     const config = vscode.workspace.getConfiguration('gitdiff');

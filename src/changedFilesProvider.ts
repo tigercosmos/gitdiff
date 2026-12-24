@@ -6,6 +6,7 @@ import { GitService, type LineCounts } from './gitService';
 import { hasNulInSniff } from './util/encoding';
 import { compilePatterns } from './util/glob';
 import { compileSearch } from './util/search';
+import { canonicalize, contains } from './util/workspacePath';
 import type { PickedRef } from './refPicker';
 
 export type ChangeStatus = 'M' | 'A' | 'D' | 'R' | 'C' | 'T' | 'U' | '?';
@@ -268,11 +269,7 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
   private isUnderTargetRepo(fsPath: string): boolean {
     const root = this.target?.repoRoot;
     if (!root) return false;
-    for (const p of [fsPath, canonicalize(fsPath)]) {
-      const rel = path.relative(root, p);
-      if (!rel.startsWith('..') && !path.isAbsolute(rel)) return true;
-    }
-    return false;
+    return contains(root, fsPath) || contains(root, canonicalize(fsPath));
   }
 
   /**
@@ -827,41 +824,11 @@ export function computeWorktreeExclusion(
     if (!wt) continue;
     const canon = canonicalize(wt);
     if (canon === mainCanon) continue;
-    if (isInside(canon, mainCanon)) {
+    if (contains(mainCanon, canon)) {
       prefixes.push(canon + path.sep);
     }
   }
   return prefixes;
-}
-
-// Keep editor URIs under the workspace path while Git uses the physical root.
-export function workspaceAlias(repoRoot: string, preferred?: vscode.Uri): string | undefined {
-  const active = preferred && vscode.workspace.getWorkspaceFolder(preferred);
-  const folders = vscode.workspace.workspaceFolders ?? [];
-  for (const { uri } of active ? [active, ...folders] : folders) {
-    if (uri.scheme !== 'file') continue;
-    if (uri.fsPath === repoRoot) return undefined;
-    if (canonicalize(uri.fsPath) === repoRoot) return uri.fsPath;
-  }
-  return undefined;
-}
-
-function canonicalize(p: string): string {
-  try {
-    // .native (not plain realpathSync) so Windows 8.3 short names and
-    // drive-letter case resolve to the same canonical long-name form as the
-    // git-sourced repoRoot these prefixes are compared against; otherwise
-    // nested-worktree exclusion silently fails on Windows.
-    return fs.realpathSync.native(p);
-  } catch {
-    return path.resolve(p);
-  }
-}
-
-function isInside(child: string, parent: string): boolean {
-  if (child === parent) return false;
-  const rel = path.relative(parent, child);
-  return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
 /**
