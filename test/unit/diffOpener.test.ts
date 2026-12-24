@@ -103,10 +103,48 @@ describe('DiffOpener in a symlinked workspace', () => {
   it('keeps a path under another open folder when the alias is open too', async () => {
     const shown = path.join(root, 'pkg/a.txt');
     assert.deepStrictEqual(await open([alias, path.join(root, 'pkg')], shown), {
+      left: '/pkg/a.txt',
+      right: shown,
+      relPath: 'pkg/a.txt',
+    });
+  });
+
+  it('maps to a workspace folder that is a symlink to a subfolder of the repo', async () => {
+    const sub = path.join(base, 'sub');
+    fs.symlinkSync(path.join(root, 'pkg'), sub);
+    const shown = path.join(sub, 'a.txt');
+    assert.deepStrictEqual(await open([sub], path.join(root, 'pkg/a.txt')), {
       left: shown,
       right: shown,
       relPath: 'pkg/a.txt',
     });
+  });
+
+  it('maps through a symlink to the repo directly inside a workspace folder', async () => {
+    const parent = path.join(base, 'parent');
+    fs.mkdirSync(parent);
+    fs.symlinkSync(root, path.join(parent, 'linked'));
+    const shown = path.join(parent, 'linked/pkg/a.txt');
+    assert.deepStrictEqual(await open([parent], path.join(root, 'pkg/a.txt')), {
+      left: shown,
+      right: shown,
+      relPath: 'pkg/a.txt',
+    });
+  });
+
+  it('maps through a link in a workspace folder to a subfolder of the repo', async () => {
+    const ws = path.join(base, 'ws');
+    fs.mkdirSync(ws);
+    fs.symlinkSync(path.join(root, 'pkg'), path.join(ws, 'pkg-link'));
+    const got = await open([ws], path.join(root, 'pkg/a.txt'));
+    assert.strictEqual(got.right, path.join(ws, 'pkg-link/a.txt'));
+  });
+
+  it('keeps both names of a rename under the folder that shows the file', async () => {
+    const folders = [alias, path.join(root, 'pkg')];
+    const got = await open(folders, path.join(root, 'pkg/b.txt'), 'pkg/a.txt');
+    assert.strictEqual(got.right, path.join(root, 'pkg/b.txt'));
+    assert.ok(!got.left.startsWith(alias), `left side left the folder: ${got.left}`);
   });
 
   it('shows the old name on the left for a renamed file', async () => {

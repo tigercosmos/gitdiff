@@ -1,8 +1,8 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { workspaceAlias } from './changedFilesProvider';
 import { GitService } from './gitService';
 import { encodeGitdiffUri } from './util/uri';
+import { workspaceUriMapper } from './util/workspacePath';
 import type { PickedRef } from './refPicker';
 
 export class DiffOpener {
@@ -51,25 +51,27 @@ export class DiffOpener {
       );
       return undefined;
     }
-    const alias = workspaceAlias(repoRoot, fileUri);
-    // Remap only paths from outside the workspace (the sidebar's, built from the
-    // physical root). A URI already under a workspace folder is the one Explorer
-    // uses; rebuilding it would resolve directory symlinks inside the repo and
-    // open the same file under a second URI.
-    const right =
-      alias && !vscode.workspace.getWorkspaceFolder(fileUri)
-        ? vscode.Uri.file(path.join(alias, workingPath))
-        : fileUri;
-    // Same path on both sides, unless the file had another name at the target.
-    const displayPath =
-      alias && relPath !== workingPath
-        ? vscode.Uri.file(path.join(alias, relPath)).path
-        : right.path;
+    // Remap only a path the workspace does not already show (the sidebar's,
+    // built from the physical root). A URI under a workspace folder is the one
+    // Explorer uses; rebuilding it would resolve directory symlinks inside the
+    // repo and open the same file under a second URI.
+    const toWorkspace = await workspaceUriMapper(repoRoot);
+    const right = vscode.workspace.getWorkspaceFolder(fileUri)
+      ? fileUri
+      : toWorkspace(fileUri.fsPath) ?? fileUri;
+    // Show the left side under the same folder, by its name at the target.
+    let displayPath: string | undefined;
+    if (right.toString() !== vscode.Uri.file(path.join(repoRoot, workingPath)).toString()) {
+      displayPath =
+        relPath === workingPath
+          ? right.path
+          : (toWorkspace(path.join(repoRoot, relPath)) ?? right).path;
+    }
     const left = encodeGitdiffUri({
       ref: sha,
       repoRoot,
       relPath,
-      ...(alias ? { displayPath } : {}),
+      ...(displayPath !== undefined ? { displayPath } : {}),
       ...(picked.branch ? { branch: picked.branch } : {}),
     });
     const fileName = path.basename(fileUri.fsPath);
