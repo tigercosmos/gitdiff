@@ -890,6 +890,13 @@ describe('Changed Files — rows, refresh and revert (e2e)', function () {
     await vscode.commands.executeCommand('gitdiff.refresh');
     await settle();
     assert.strictEqual(await left(), 'one\ntwo\nthree\n');
+
+    // And nothing again once it is no longer a rename.
+    git(root, ['reset', '-q']);
+    git(root, ['checkout', '-q', '--', 'old.ts']);
+    await vscode.commands.executeCommand('gitdiff.refresh');
+    await settle();
+    assert.strictEqual(await left(), '');
   });
 
   it('gives up on a runaway search pattern with an error', async () => {

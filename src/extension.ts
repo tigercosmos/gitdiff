@@ -521,16 +521,17 @@ async function workingSideChanged(right: vscode.Uri, fileUri: vscode.Uri): Promi
   return onDisk !== (right.scheme === 'file');
 }
 
-/** Whether git now has an old name for a file that was new when its diff was opened. */
-async function isNowRenamed(
+/** Whether the diff should now show the file at the target under another name. */
+async function originalPathChanged(
   git: GitService,
-  { ref, repoRoot, relPath, workingPath }: ReturnType<typeof decodeGitdiffUri>,
+  { ref, repoRoot, relPath, workingPath = relPath }: ReturnType<typeof decodeGitdiffUri>,
 ): Promise<boolean> {
-  if (workingPath !== undefined || ref === EMPTY_TREE_SHA) return false;
+  if (ref === EMPTY_TREE_SHA) return false;
   try {
-    if (await git.pathExistsAtRef(repoRoot, ref, relPath)) return false;
+    if (await git.pathExistsAtRef(repoRoot, ref, workingPath)) return workingPath !== relPath;
     const rows = await git.listChangedPaths(repoRoot, ref);
-    return rows.some((r) => r.relPath === relPath && r.origPath !== undefined);
+    const row = rows.find((r) => r.relPath === workingPath);
+    return (row?.origPath ?? workingPath) !== relPath;
   } catch {
     return false;
   }
@@ -659,7 +660,7 @@ async function refreshOrCloseUnsupported(
 
   // Re-open rather than re-render when the diff itself is out of date: the
   // branch has moved, the working file has been deleted or has come back, or git
-  // now sees a file that was new as a renamed one.
+  // now gives the file another old name, or none.
   // Not for a commit's own diff, whose modified side is no working-tree file.
   const input = tab?.input;
   if (tab && reopen && input instanceof vscode.TabInputTextDiff) {
@@ -668,7 +669,7 @@ async function refreshOrCloseUnsupported(
       fileUri.scheme === 'file' &&
       (branchAdvanced ||
         (await workingSideChanged(input.modified, fileUri)) ||
-        (await isNowRenamed(git, parts)))
+        (await originalPathChanged(git, parts)))
     ) {
       const picked = {
         ref: effectiveSha,

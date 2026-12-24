@@ -436,6 +436,20 @@ describe('ChangedFilesProvider files that are not really in the tree', () => {
     provider.dispose();
   });
 
+  it('lists a file that moved out of the sparse checkout as deleted', async () => {
+    const { provider } = setup({
+      ...fakeGit,
+      listChangedPaths: async () => [{ relPath: 'out/new', status: 'R', origPath: 'in/old' }],
+      listSkipWorktreePaths: async () => ['out/new'],
+    });
+    await provider.setTarget(TARGET, root);
+    assert.deepStrictEqual(
+      provider.getAllFiles().map((f: any) => [f.relPath, f.status]),
+      [['in/old', 'D']],
+    );
+    provider.dispose();
+  });
+
   it('keeps a deleted file deleted when its folder became a link to another', async function () {
     fs.mkdirSync(path.join(root, 'other'));
     fs.writeFileSync(path.join(root, 'other', 'f'), 'x\n');

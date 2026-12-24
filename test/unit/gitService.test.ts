@@ -663,6 +663,9 @@ describe('GitService', function () {
     git(path.join(wt, 'p'), ['init', '-q']);
     fs.writeFileSync(path.join(wt, 'p', 'f'), 'nested work\n');
     await assertRefuses(wt, /repository of its own/, 'p/f');
+    // Nor while this repository still tracks the file as well.
+    git(wt, ['reset', '-q']);
+    await assertRefuses(wt, /repository of its own/, 'p/f');
     assert.strictEqual(fs.readFileSync(path.join(wt, 'p', 'f'), 'utf8'), 'nested work\n');
   });
 
@@ -694,6 +697,66 @@ describe('GitService', function () {
     await svc.revertFileToRef(wt, 'HEAD', 'Foo');
     assert.strictEqual(fs.readFileSync(path.join(wt, 'Foo'), 'utf8'), 'orig\n');
     assert.deepStrictEqual(await svc.listChangedPaths(wt, 'HEAD'), []);
+  });
+
+  it('revertFileToRef refuses to overwrite an untracked file spelled in another case', async function () {
+    const wt = makeRepo();
+    fs.mkdirSync(path.join(wt, 'Dir'));
+    fs.writeFileSync(path.join(wt, 'Dir', 'Foo'), 'orig\n');
+    if (!fs.existsSync(path.join(wt, 'dir', 'foo'))) this.skip();
+    commit(wt, 'baseline');
+    git(wt, ['rm', '-rq', 'Dir']);
+    fs.mkdirSync(path.join(wt, 'Dir'), { recursive: true });
+    fs.writeFileSync(path.join(wt, 'Dir', 'foo'), 'draft\n');
+    await assertRefuses(wt, /Revert "Dir\/foo" first/, 'Dir/Foo');
+    assert.strictEqual(fs.readFileSync(path.join(wt, 'Dir', 'foo'), 'utf8'), 'draft\n');
+  });
+
+  it('revertFileToRef knows a case-only rename by the rules of the disk', async function () {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'Σ'), 'line1\nline2\n');
+    // One name to APFS, two to JavaScript's toLowerCase().
+    if (!fs.existsSync(path.join(wt, 'ς'))) this.skip();
+    commit(wt, 'baseline');
+    git(wt, ['mv', '-f', 'Σ', 'ς']);
+    await svc.revertFileToRef(wt, 'HEAD', 'ς', 'Σ');
+    assert.deepStrictEqual(await svc.listChangedPaths(wt, 'HEAD'), []);
+    assert.strictEqual(fs.readFileSync(path.join(wt, 'Σ'), 'utf8'), 'line1\nline2\n');
+  });
+
+  it('revertFileToRef reverts a file that was moved up to the name of its folder', async () => {
+    const wt = makeRepo();
+    fs.mkdirSync(path.join(wt, 'x', 'd'), { recursive: true });
+    fs.writeFileSync(path.join(wt, 'x', 'd', 'f'), 'line1\nline2\nline3\n');
+    commit(wt, 'baseline');
+    git(wt, ['mv', 'x/d/f', 'tmp']);
+    fs.rmSync(path.join(wt, 'x'), { recursive: true, force: true });
+    git(wt, ['mv', 'tmp', 'x']);
+    await svc.revertFileToRef(wt, 'HEAD', 'x', 'x/d/f');
+    assert.strictEqual(
+      fs.readFileSync(path.join(wt, 'x', 'd', 'f'), 'utf8'),
+      'line1\nline2\nline3\n',
+    );
+    assert.deepStrictEqual(await svc.listChangedPaths(wt, 'HEAD'), []);
+  });
+
+  it('revertFileToRef keeps a staged addition that it cannot delete', async function () {
+    if (process.platform === 'win32' || process.getuid?.() === 0) this.skip();
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'seed'), 'x\n');
+    commit(wt, 'baseline');
+    const dir = path.join(wt, 'p');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'f'), 'staged\n');
+    git(wt, ['add', '.']);
+    fs.chmodSync(dir, 0o555);
+    try {
+      await assert.rejects(svc.revertFileToRef(wt, 'HEAD', 'p/f'), /EACCES/);
+      const staged = execFileSync('git', ['show', ':p/f'], { cwd: wt }).toString();
+      assert.strictEqual(staged, 'staged\n');
+    } finally {
+      fs.chmodSync(dir, 0o755);
+    }
   });
 
   it('revertFileToRef does not take a hard link at the old name for the renamed file', async () => {
@@ -780,6 +843,29 @@ describe('GitService', function () {
     plan = await svc.planRevert(wt, 'HEAD', 'f');
     await svc.revertFileToRef(wt, 'HEAD', 'f', undefined, plan.fingerprint);
     assert.strictEqual(fs.readFileSync(path.join(wt, 'f'), 'utf8'), 'orig\n');
+  });
+
+  it('revertFileToRef notices an edit that keeps the size and mtime, and a moved HEAD', async () => {
+    const wt = makeRepo();
+    const file = path.join(wt, 'f');
+    fs.writeFileSync(file, 'v1\n');
+    commit(wt, 'one');
+    const one = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wt }).toString().trim();
+    fs.writeFileSync(file, 'v2\n');
+    commit(wt, 'two');
+
+    fs.writeFileSync(file, '1111\n');
+    fs.utimesSync(file, 1e9, 1e9);
+    let { fingerprint } = await svc.planRevert(wt, one, 'f');
+    fs.writeFileSync(file, '2222\n');
+    fs.utimesSync(file, 1e9, 1e9);
+    await assert.rejects(svc.revertFileToRef(wt, one, 'f', undefined, fingerprint), /changed/);
+
+    // What was HEAD's version is a staged draft after a soft reset.
+    fs.unlinkSync(file);
+    ({ fingerprint } = await svc.planRevert(wt, one, 'f'));
+    git(wt, ['reset', '-q', '--soft', one]);
+    await assert.rejects(svc.revertFileToRef(wt, one, 'f', undefined, fingerprint), /changed/);
   });
 
   it('repoRoot keeps a space at the end of the folder name', async function () {
@@ -1138,6 +1224,20 @@ describe('GitService.branchTip', function () {
     git(wt, ['tag', 'topic']);
     assert.strictEqual(await svc.branchTip(wt, 'topic'), tip);
     assert.notStrictEqual(await svc.verifyRef(wt, 'topic'), tip);
+  });
+
+  it('takes the names that git and the branch list use beside such a tag', async () => {
+    const wt = makeRepo();
+    fs.writeFileSync(path.join(wt, 'a.txt'), '1\n');
+    commit(wt, 'one');
+    git(wt, ['branch', 'topic']);
+    git(wt, ['tag', 'topic']);
+    const names = (await svc.listBranchesLocal(wt)).map((b: { name: string }) => b.name);
+    assert.ok(names.includes('topic'), `got ${names}`);
+    assert.strictEqual(
+      await svc.branchTip(wt, 'heads/topic'),
+      await svc.branchTip(wt, 'topic'),
+    );
   });
 
   it('undefined for a SHA and for relative revisions', async () => {
