@@ -68,6 +68,33 @@ describe('filterFiles (path-only)', () => {
     assert.deepStrictEqual(paths, ['src/a.ts', 'vendor/b.ts']);
   });
 
+  it('applies filename keywords to both include and exclude', async () => {
+    const auth = file('middleware/third_party_auth.go');
+    const out = await filterFiles(
+      [auth, file('middleware/third_party_rate_limit.go'), file('utils/main.go')],
+      { ...blankFilter, include: 'THIRD_PARTY_', exclude: 'Rate_Limit' },
+    );
+    assert.deepStrictEqual(out.files, [auth]);
+  });
+
+  it('includes files by partial directory name and excludes by filename', async () => {
+    const report = file('middleware/report.go');
+    const out = await filterFiles(
+      [report, file('middleware/third_party_auth.go'), file('handler/report.go')],
+      { ...blankFilter, include: 'middle', exclude: 'party' },
+    );
+    assert.deepStrictEqual(out.files, [report]);
+  });
+
+  it('excludes a partial directory name from mixed keyword and glob results', async () => {
+    const auth = file('handler/auth.go');
+    const out = await filterFiles(
+      [auth, file('middleware/third_party_auth.go'), file('src/Middleware/index.ts')],
+      { ...blankFilter, include: 'auth, *.ts', exclude: 'MIDDLE' },
+    );
+    assert.deepStrictEqual(out.files, [auth]);
+  });
+
   it('include and exclude can combine', async () => {
     const out = await filterFiles(
       [file('src/a.ts'), file('src/a.test.ts'), file('lib/b.ts')],
