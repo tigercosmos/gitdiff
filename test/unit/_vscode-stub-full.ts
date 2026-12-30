@@ -63,6 +63,8 @@ export const commands = {
 export const window = {
   /** Tests assign this; VS Code leaves it undefined when no editor is focused. */
   activeTextEditor: undefined as { document: { uri: Uri } } | undefined,
+  /** Tests assign `activeTab`; VS Code leaves it undefined when no tab is open. */
+  tabGroups: { activeTabGroup: { activeTab: undefined as { input: unknown } | undefined } },
   showErrorMessage(_msg: string) {
     return Promise.resolve(undefined);
   },
@@ -73,6 +75,19 @@ export const window = {
     return Promise.resolve(undefined);
   },
 };
+
+export class TabInputText {
+  constructor(readonly uri: Uri) {}
+}
+export class TabInputCustom extends TabInputText {}
+export class TabInputNotebook extends TabInputText {}
+export class TabInputTextDiff {
+  constructor(
+    readonly original: Uri,
+    readonly modified: Uri,
+  ) {}
+}
+export class TabInputNotebookDiff extends TabInputTextDiff {}
 
 export enum QuickPickItemKind {
   Separator = -1,

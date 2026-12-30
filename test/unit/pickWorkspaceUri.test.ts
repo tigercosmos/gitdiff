@@ -43,6 +43,23 @@ describe('pickAnyWorkspaceFileUri', () => {
   afterEach(() => {
     stub.workspace.workspaceFolders = undefined;
     stub.window.activeTextEditor = undefined;
+    stub.window.tabGroups.activeTabGroup.activeTab = undefined;
+  });
+
+  it('uses the file of the active tab when its editor is not a text editor', () => {
+    setState({ folders: [WORKTREE, REPO] });
+    const uri = stub.Uri.file(`${REPO}/nb.ipynb`);
+    stub.window.tabGroups.activeTabGroup.activeTab = { input: new stub.TabInputNotebook(uri) };
+    assert.strictEqual(pickAnyWorkspaceFileUri()?.fsPath, `${REPO}/nb.ipynb`);
+  });
+
+  it('uses the working-tree side when the left side of a diff has the focus', () => {
+    setState({ folders: [WORKTREE, REPO], active: `${REPO}/a.ts`, activeScheme: 'gitdiff' });
+    const left = stub.window.activeTextEditor.document.uri;
+    const input = new stub.TabInputTextDiff(left, stub.Uri.file(`${REPO}/a.ts`));
+    stub.window.tabGroups.activeTabGroup.activeTab = { input };
+    const picked = pickAnyWorkspaceFileUri();
+    assert.deepStrictEqual([picked?.scheme, picked?.fsPath], ['file', `${REPO}/a.ts`]);
   });
 
   it('uses the active editor when it lives inside the open folder', () => {

@@ -168,24 +168,24 @@
       "explorer/context": [
         {
           "command": "gitdiff.compareWithBranch",
-          "when": "resourceScheme == file && !explorerResourceIsFolder",
+          "when": "(resourceScheme == file || resourceScheme == vscode-remote) && !explorerResourceIsFolder",
           "group": "3_compare@1"
         },
         {
           "command": "gitdiff.compareWithCommit",
-          "when": "resourceScheme == file && !explorerResourceIsFolder",
+          "when": "(resourceScheme == file || resourceScheme == vscode-remote) && !explorerResourceIsFolder",
           "group": "3_compare@2"
         }
       ],
       "editor/title/context": [
         {
           "command": "gitdiff.compareWithBranch",
-          "when": "resourceScheme == file",
+          "when": "resourceScheme == file || resourceScheme == vscode-remote",
           "group": "3_compare@1"
         },
         {
           "command": "gitdiff.compareWithCommit",
-          "when": "resourceScheme == file",
+          "when": "resourceScheme == file || resourceScheme == vscode-remote",
           "group": "3_compare@2"
         }
       ],

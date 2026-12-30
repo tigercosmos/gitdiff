@@ -416,12 +416,34 @@ async function runCompare(
   opener: DiffOpener,
   changedFiles: ChangedFilesProvider,
 ): Promise<void> {
-  const target = uri ?? vscode.window.activeTextEditor?.document.uri;
+  const target = uri ?? activeFileUri();
   if (!target) {
     void vscode.window.showInformationMessage('Open a file from your workspace first.');
     return;
   }
   await runCompareForUri(target, mode, picker, opener, changedFiles);
+}
+
+/**
+ * The file that a command without an argument is about. The active text editor
+ * is not enough: it is the read-only `gitdiff:` document when the left side of
+ * a diff has the focus, and a notebook or custom editor has none for the file.
+ */
+function activeFileUri(): vscode.Uri | undefined {
+  const editor = vscode.window.activeTextEditor?.document.uri;
+  if (editor?.scheme === 'file') return editor;
+  const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+  if (input instanceof vscode.TabInputTextDiff || input instanceof vscode.TabInputNotebookDiff) {
+    return workingFileUri({ left: input.original, right: input.modified });
+  }
+  if (
+    input instanceof vscode.TabInputText ||
+    input instanceof vscode.TabInputNotebook ||
+    input instanceof vscode.TabInputCustom
+  ) {
+    return input.uri;
+  }
+  return editor;
 }
 
 async function runCompareForUri(
@@ -473,7 +495,7 @@ function pickRef(mode: Mode, picker: RefPicker, fileUri: vscode.Uri) {
 export function pickAnyWorkspaceFileUri(): vscode.Uri | undefined {
   const folder = vscode.workspace.workspaceFolders?.[0];
   const folderUri = folder?.uri.scheme === 'file' ? folder.uri : undefined;
-  const active = vscode.window.activeTextEditor?.document.uri;
+  const active = activeFileUri();
   if (active && active.scheme === 'file') {
     // No workspace folder to fall back to (a loose file window): the active
     // file is the only thing we can resolve from.
