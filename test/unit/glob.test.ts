@@ -129,6 +129,27 @@ describe('compilePatterns', () => {
     }
   });
 
+  it('excludes a folder with its contents, also for a name that ends in **', () => {
+    for (const pattern of ['./build**', 'build**']) {
+      check(pattern, ['build.md', 'build-out/a/b.js'], ['src/a.ts'], { kind: 'exclude' });
+      check(pattern, ['build.md'], ['build-out/a/b.js', 'src/a.ts'], { kind: 'include' });
+    }
+  });
+
+  it('includes the contents of a folder for a name that ends in **/**', () => {
+    check('build**/**', ['build-out/a/b.js'], ['src/a.ts'], { kind: 'include' });
+  });
+
+  it('takes a backslash as a separator', () => {
+    check('src\\*.ts', ['src/a.ts', 'lib/src/b.ts'], ['a.ts', 'src/deep/a.ts']);
+    check('src\\', ['src/a.ts'], ['a.ts']);
+  });
+
+  it('matches no file with a lone dot', () => {
+    check('.', [], ['a.ts', 'src/a.ts', '.env']);
+    check('./.', [], ['a.ts', 'src/a.ts', '.env']);
+  });
+
   it('follows the letter case of the file system', () => {
     check('*.TS', ['a.ts'], [], { ignoreCase: true });
     check('*.TS', [], ['a.ts'], { ignoreCase: false });

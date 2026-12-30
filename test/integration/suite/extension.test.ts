@@ -834,6 +834,38 @@ describe('gitdiff e2e', function () {
       }
     });
 
+    it('compares the current file when a commit\'s own diff is open', async () => {
+      const root = makeRepo();
+      const filePath = path.join(root, 'h.txt');
+      fs.writeFileSync(filePath, 'v1\n');
+      commit(root, 'init');
+      fs.writeFileSync(filePath, 'v2\n');
+      commit(root, 'second');
+      const sha = git(root, ['rev-parse', 'HEAD']).trim();
+      fs.writeFileSync(filePath, 'v3\n');
+      for (const command of ['gitdiff.compareWithBranch', 'gitdiff.changeTarget']) {
+        await vscode.commands.executeCommand('gitdiff.openCommitDiffForFile', {
+          repoRoot: realRepoPath(root),
+          relPath: 'h.txt',
+          sha,
+        });
+        assert.ok(await waitFor(() => activeTabLabel().includes(' @ ')), activeTabLabel());
+        await settle(300);
+        const cap = captureMessages();
+        let reachedPicker = false;
+        try {
+          await withQuickPickPicking(
+            () => ((reachedPicker = true), false),
+            () => vscode.commands.executeCommand(command),
+          );
+        } finally {
+          cap.restore();
+        }
+        assert.deepStrictEqual(cap.infos, [], command);
+        assert.ok(reachedPicker, command);
+      }
+    });
+
     it('compares the active file when its editor is not a text editor', async () => {
       const root = makeRepo();
       const filePath = path.join(root, 'nb.ipynb');
@@ -1743,6 +1775,17 @@ describe('gitdiff e2e', function () {
   });
 
   describe('GitDiff branding (post-rename)', () => {
+    it('offers the compare commands in the palette for every GitDiff diff', () => {
+      // Both sides of a deleted file's diff are `gitdiff:`, so the scheme of
+      // the active resource is not enough.
+      const { commandPalette } = vscode.extensions.getExtension('tigercosmos.gitdiff')!.packageJSON
+        .contributes.menus;
+      for (const command of ['gitdiff.compareWithBranch', 'gitdiff.compareWithCommit']) {
+        const entry = commandPalette.find((e: { command: string }) => e.command === command);
+        assert.match(entry.when, /^gitdiff\.activeDiff \|\| /);
+      }
+    });
+
     it('all command titles use the "GitDiff:" prefix', async () => {
       // We can't read the package.json title at runtime via the API for
       // arbitrary commands, but we can fetch via vscode.commands and verify

@@ -144,7 +144,7 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
         void vscode.window.showInformationMessage('No active GitDiff diff.');
         return;
       }
-      await runCompareForUri(workingFileUri(active), 'pick', picker, opener, changedFiles);
+      await runCompareForUri(currentFileUri(active), 'pick', picker, opener, changedFiles);
     }),
     // Refresh all open gitdiff: tabs when our config changes, since that may
     // alter what `git` resolves to (e.g., gitdiff.gitPath).
@@ -434,7 +434,7 @@ function activeFileUri(): vscode.Uri | undefined {
   if (editor?.scheme === 'file') return editor;
   const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
   if (input instanceof vscode.TabInputTextDiff || input instanceof vscode.TabInputNotebookDiff) {
-    return workingFileUri({ left: input.original, right: input.modified });
+    return currentFileUri({ left: input.original, right: input.modified });
   }
   if (
     input instanceof vscode.TabInputText ||
@@ -528,6 +528,18 @@ function workingFileUri(pair: { left: vscode.Uri; right: vscode.Uri }): vscode.U
     return vscode.Uri.file(path.join(repoRoot, workingPath ?? relPath));
   } catch {
     return pair.right;
+  }
+}
+
+/** As `workingFileUri`, but a commit's own diff gives the file as it is now. */
+function currentFileUri(pair: { left: vscode.Uri; right: vscode.Uri }): vscode.Uri {
+  const uri = workingFileUri(pair);
+  if (uri.scheme !== GITDIFF_SCHEME) return uri;
+  try {
+    const { repoRoot, relPath } = decodeGitdiffUri(uri);
+    return vscode.Uri.file(path.join(repoRoot, relPath));
+  } catch {
+    return uri;
   }
 }
 

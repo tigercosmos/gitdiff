@@ -138,11 +138,11 @@
       "commandPalette": [
         {
           "command": "gitdiff.compareWithBranch",
-          "when": "activeEditor && (resourceScheme == file || resourceScheme == vscode-remote)"
+          "when": "gitdiff.activeDiff || activeEditor && (resourceScheme == file || resourceScheme == vscode-remote)"
         },
         {
           "command": "gitdiff.compareWithCommit",
-          "when": "activeEditor && (resourceScheme == file || resourceScheme == vscode-remote)"
+          "when": "gitdiff.activeDiff || activeEditor && (resourceScheme == file || resourceScheme == vscode-remote)"
         },
         {
           "command": "gitdiff.refresh",
