@@ -27,6 +27,35 @@ describe('compilePatterns', () => {
     assert.strictEqual(m.test('README.txt'), false);
   });
 
+  it('matches plain text anywhere in the filename regardless of case', () => {
+    const m = compilePatterns('Third_Party_')!;
+    assert.strictEqual(m.test('middleware/third_party_auth.go'), true);
+    assert.strictEqual(m.test('my_THIRD_PARTY_limit.go'), true);
+    assert.strictEqual(m.test('middleware/auth.go'), false);
+  });
+
+  it('matches partial directory names at any depth regardless of case', () => {
+    const m = compilePatterns('middle')!;
+    assert.strictEqual(m.test('middleware/report.go'), true);
+    assert.strictEqual(m.test('src/Middleware/third_party_auth.go'), true);
+    assert.strictEqual(m.test('handler/third_party_auth.go'), false);
+  });
+
+  it('mixes keywords with case-sensitive globs and paths', () => {
+    const m = compilePatterns('auth, *.{ts,tsx}, src/main.go')!;
+    assert.strictEqual(m.test('middleware/ThirdPartyAuth.go'), true);
+    assert.strictEqual(m.test('ui/index.tsx'), true);
+    assert.strictEqual(m.test('ui/index.TSX'), false);
+    assert.strictEqual(m.test('src/main.go'), true);
+    assert.strictEqual(m.test('src/main.go.bak'), false);
+  });
+
+  it('does not treat glob syntax as literal path substrings', () => {
+    for (const pattern of ['*.go', 'x?', '[ab]', '{a,b}', '@(a|b)', '+(a|b)']) {
+      assert.strictEqual(compilePatterns(pattern)!.test('prefix' + pattern + '.txt'), false, pattern);
+    }
+  });
+
   it('expands trailing slash into a recursive folder match', () => {
     const m = compilePatterns('src/')!;
     assert.strictEqual(m.test('src/a.ts'), true);

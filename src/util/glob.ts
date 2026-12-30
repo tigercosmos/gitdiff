@@ -9,7 +9,8 @@ type IMinimatch = InstanceType<typeof M.Minimatch>;
 /**
  * Compile a VSCode-Search-style comma-separated pattern list into a matcher.
  *
- * Sugar (matches the VSCode Search inputs the user is mirroring):
+ * Plain text also matches case-insensitive substrings of the repository-relative path.
+ * Existing path rules:
  *  - bare segment without `/` or `*` (e.g. `node_modules`) → match anywhere
  *    in the tree (`{name,**\/name,name/**,**\/name/**}`)
  *  - trailing `/` (e.g. `src/`) → everything under that folder (`src/**`)
@@ -27,7 +28,13 @@ export function compilePatterns(input: string | undefined): GlobMatcher | undefi
   if (patterns.length === 0) return undefined;
 
   const matchers: IMinimatch[] = [];
+  const keywords: string[] = [];
   for (const raw of patterns) {
+    // Paths, glob syntax and escapes keep their original minimatch semantics.
+    if (!/[/\\*?[\]{}]|^!|[+@!]\(/.test(raw)) {
+      keywords.push(raw.toLowerCase());
+    }
+
     const expanded = expandPattern(raw);
     try {
       // matchBase: a pattern that contains no slashes (e.g. `*.ts`) also
@@ -39,9 +46,14 @@ export function compilePatterns(input: string | undefined): GlobMatcher | undefi
       // Skip patterns minimatch can't parse rather than poisoning the whole list.
     }
   }
-  if (matchers.length === 0) return undefined;
+  if (matchers.length === 0 && keywords.length === 0) return undefined;
   return {
     test(p: string): boolean {
+      if (keywords.length > 0) {
+        const lowerPath = p.toLowerCase();
+        if (keywords.some((keyword) => lowerPath.includes(keyword))) return true;
+      }
+
       for (const m of matchers) {
         if (m.match(p)) return true;
       }
