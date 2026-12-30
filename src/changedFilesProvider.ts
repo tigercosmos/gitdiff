@@ -4,7 +4,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { GitService, type LineCounts } from './gitService';
 import { hasNulInSniff } from './util/encoding';
-import { compilePatterns } from './util/glob';
+import { compilePatterns, type GlobMatcher } from './util/glob';
 import { compileSearch } from './util/search';
 import { RegexScanner } from './util/regexScan';
 import { canonicalize, contains, isBehindSymlink, samePath } from './util/workspacePath';
@@ -355,8 +355,9 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
     return this.files;
   }
 
-  getFilter(): FilterState {
-    return { ...this.filter };
+  /** The files that the view lists: the changed files that pass its filters. */
+  getVisibleFiles(options: FilterOptions = {}): Promise<FilterResult> {
+    return filterFiles(this.files, this.filter, { ...options, repoRoot: this.target?.repoRoot });
   }
 
   getViewMode(): ViewMode {
@@ -684,7 +685,7 @@ export class ChangedFilesProvider implements vscode.WebviewViewProvider, vscode.
     const token = ++this.filterSeq;
     this.filterAbort?.abort();
     const { signal } = (this.filterAbort = new AbortController());
-    const result = await filterFiles(this.files, this.filter, {
+    const result = await this.getVisibleFiles({
       isCancelled: () => token !== this.filterSeq,
       signal,
     });
@@ -830,6 +831,8 @@ export interface FilterOptions {
   isCancelled?: () => boolean;
   /** Stops a search at once, without waiting for the file being tested. */
   signal?: AbortSignal;
+  /** The folder that `./` and `../` filters start from. */
+  repoRoot?: string;
 }
 
 /** Max parallel `readFile` operations during a content search. */
@@ -840,8 +843,16 @@ export async function filterFiles(
   filter: FilterState,
   options: FilterOptions = {},
 ): Promise<FilterResult> {
-  const include = compilePatterns(filter.include);
-  const exclude = compilePatterns(filter.exclude);
+  let include: GlobMatcher | undefined;
+  let exclude: GlobMatcher | undefined;
+  try {
+    const { repoRoot } = options;
+    include = compilePatterns(filter.include, { repoRoot, kind: 'include' });
+    exclude = compilePatterns(filter.exclude, { repoRoot, kind: 'exclude' });
+  } catch (err) {
+    // No results, as in VS Code Search, but say why.
+    return { files: [], error: err instanceof Error ? err.message : String(err) };
+  }
   const compiled = compileSearch({
     query: filter.search,
     matchCase: filter.matchCase,
@@ -1186,12 +1197,12 @@ body {
 </div>
 <div class="row">
   <div class="input-wrap">
-    <input id="include" type="text" placeholder="files to include" aria-label="files to include" />
+    <input id="include" type="text" placeholder="files to include (e.g. *.ts, *auth*, src/)" aria-label="files to include" />
   </div>
 </div>
 <div class="row">
   <div class="input-wrap">
-    <input id="exclude" type="text" placeholder="files to exclude" aria-label="files to exclude" />
+    <input id="exclude" type="text" placeholder="files to exclude (e.g. *.ts, *auth*, src/)" aria-label="files to exclude" />
   </div>
 </div>
 <div id="target-bar" class="target-bar"></div>

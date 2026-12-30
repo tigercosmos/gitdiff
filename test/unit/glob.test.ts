@@ -1,128 +1,173 @@
 import * as assert from 'assert';
-import { compilePatterns } from '../../src/util/glob';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import type { GlobOptions } from '../../src/util/glob';
 
+// Loads `vscode` through workspacePath.ts. Same stub pattern as the other unit tests.
+const Module = require('module');
+const originalResolve = Module._resolveFilename;
+Module._resolveFilename = function (request: string, ...rest: unknown[]) {
+  if (request === 'vscode') {
+    return require.resolve('./_vscode-stub-full');
+  }
+  return originalResolve.call(this, request, ...rest);
+};
+
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { compilePatterns } = require('../../src/util/glob') as typeof import('../../src/util/glob');
+
+/**
+ * The expected values follow VS Code Search 1.151: `QueryBuilder.parseSearchPaths`
+ * and the ripgrep it runs.
+ */
 describe('compilePatterns', () => {
+  /** Of `paths`, those the pattern matches. */
+  function matched(pattern: string, paths: string[], options?: GlobOptions): string[] {
+    const m = compilePatterns(pattern, options);
+    assert.ok(m, 'expected a matcher');
+    return paths.filter((p) => m.test(p));
+  }
+  function check(pattern: string, yes: string[], no: string[], options?: GlobOptions): void {
+    assert.deepStrictEqual(matched(pattern, [...yes, ...no], options), yes, pattern);
+  }
+
   it('returns undefined for empty / whitespace input', () => {
-    assert.strictEqual(compilePatterns(undefined), undefined);
-    assert.strictEqual(compilePatterns(''), undefined);
-    assert.strictEqual(compilePatterns('   '), undefined);
-    assert.strictEqual(compilePatterns(',,'), undefined);
-  });
-
-  it('matches a bare segment anywhere in the tree', () => {
-    const m = compilePatterns('node_modules')!;
-    assert.ok(m);
-    assert.strictEqual(m.test('node_modules'), true);
-    assert.strictEqual(m.test('foo/node_modules'), true);
-    assert.strictEqual(m.test('node_modules/sub/x'), true);
-    assert.strictEqual(m.test('a/node_modules/b.ts'), true);
-    assert.strictEqual(m.test('vendor/lib.ts'), false);
-  });
-
-  it('matches a bare filename anywhere in the tree', () => {
-    const m = compilePatterns('README.md')!;
-    // README.md has a '.' but no '/' and no '*' so it qualifies as bare.
-    assert.strictEqual(m.test('README.md'), true);
-    assert.strictEqual(m.test('docs/README.md'), true);
-    assert.strictEqual(m.test('README.txt'), false);
-  });
-
-  it('matches plain text anywhere in the filename regardless of case', () => {
-    const m = compilePatterns('Third_Party_')!;
-    assert.strictEqual(m.test('middleware/third_party_auth.go'), true);
-    assert.strictEqual(m.test('my_THIRD_PARTY_limit.go'), true);
-    assert.strictEqual(m.test('middleware/auth.go'), false);
-  });
-
-  it('matches partial directory names at any depth regardless of case', () => {
-    const m = compilePatterns('middle')!;
-    assert.strictEqual(m.test('middleware/report.go'), true);
-    assert.strictEqual(m.test('src/Middleware/third_party_auth.go'), true);
-    assert.strictEqual(m.test('handler/third_party_auth.go'), false);
-  });
-
-  it('mixes keywords with case-sensitive globs and paths', () => {
-    const m = compilePatterns('auth, *.{ts,tsx}, src/main.go')!;
-    assert.strictEqual(m.test('middleware/ThirdPartyAuth.go'), true);
-    assert.strictEqual(m.test('ui/index.tsx'), true);
-    assert.strictEqual(m.test('ui/index.TSX'), false);
-    assert.strictEqual(m.test('src/main.go'), true);
-    assert.strictEqual(m.test('src/main.go.bak'), false);
-  });
-
-  it('does not treat glob syntax as literal path substrings', () => {
-    for (const pattern of ['*.go', 'x?', '[ab]', '{a,b}', '@(a|b)', '+(a|b)']) {
-      assert.strictEqual(compilePatterns(pattern)!.test('prefix' + pattern + '.txt'), false, pattern);
+    for (const input of [undefined, '', '   ', ',,']) {
+      assert.strictEqual(compilePatterns(input), undefined);
     }
   });
 
-  it('expands trailing slash into a recursive folder match', () => {
-    const m = compilePatterns('src/')!;
-    assert.strictEqual(m.test('src/a.ts'), true);
-    assert.strictEqual(m.test('src/deep/nested/file.ts'), true);
-    assert.strictEqual(m.test('other/src/a.ts'), false);
-    assert.strictEqual(m.test('src'), false);
+  it('matches a plain name as a whole file or folder name at any depth', () => {
+    check(
+      'node_modules',
+      ['node_modules', 'foo/node_modules', 'node_modules/sub/x', 'a/node_modules/b.ts'],
+      ['vendor/lib.ts', 'my_node_modules/x'],
+    );
+    check('README.md', ['README.md', 'docs/README.md'], ['README.txt', 'README.md.bak']);
   });
 
-  it('uses patterns with / or * verbatim', () => {
-    const m = compilePatterns('**/*.ts')!;
-    assert.strictEqual(m.test('a.ts'), true);
-    assert.strictEqual(m.test('src/a.ts'), true);
-    assert.strictEqual(m.test('deep/nested/x.ts'), true);
-    assert.strictEqual(m.test('a.js'), false);
+  it('does not match a plain name as a substring; wildcards do that', () => {
+    check('auth', ['auth/login.go'], ['middleware/third_party_auth.go', 'auth.go']);
+    check('*auth*', ['auth/login.go', 'middleware/third_party_auth.go', 'my_auths/x.go'], ['a.go']);
   });
 
-  it('treats a slashless wildcard like a basename match across folders (VSCode semantics)', () => {
-    // `*.ts` should match `src/foo.ts` the way VSCode Search does — without
-    // matchBase the user gets surprising "no results" for the most common
-    // include input. Same for `*.test.ts`.
-    const m = compilePatterns('*.ts')!;
-    assert.strictEqual(m.test('a.ts'), true);
-    assert.strictEqual(m.test('src/foo.ts'), true);
-    assert.strictEqual(m.test('deep/sub/x.ts'), true);
-    assert.strictEqual(m.test('a.js'), false);
-    const t = compilePatterns('*.test.ts')!;
-    assert.strictEqual(t.test('a.test.ts'), true);
-    assert.strictEqual(t.test('src/foo.test.ts'), true);
-    assert.strictEqual(t.test('src/foo.ts'), false);
+  it('matches a path with slashes at any depth, as a file or a folder', () => {
+    check('foo/bar', ['foo/bar', 'foo/bar/q.c', 'x/foo/bar/q.c'], ['foo/x/bar', 'afoo/bar']);
+    check('src/*.ts', ['src/a.ts', 'other/src/b.ts'], ['src/deep/a.ts']);
+  });
+
+  it('ignores a trailing slash', () => {
+    check('src/', ['src/a.ts', 'src/deep/file.ts', 'other/src/a.ts'], ['srcs/a.ts']);
+  });
+
+  it('matches wildcards without a slash at any depth', () => {
+    check('*.ts', ['a.ts', 'src/foo.ts', 'deep/sub/x.ts', 'gen.ts/k.py'], ['a.js']);
+    check('**/*.ts', ['a.ts', 'src/a.ts'], ['a.js']);
+    check('**.ts', ['a.ts', 'src/a.ts'], ['a.js']);
+    check('x?.c', ['x1.c', 'a/x2.c'], ['x.c', 'x12.c']);
+    check('x[!1].c', ['x2.c'], ['x1.c']);
+  });
+
+  it('treats a leading dot as a suffix', () => {
+    check('.ts', ['a.ts', 'src/b.ts'], ['a.tsx']);
+    check('.env', ['.env', 'config/.env', 'prod.env'], ['.env.local']);
+  });
+
+  it('anchors ./ patterns at the repo root', () => {
+    check('./src', ['src/a.ts', 'src/deep/b.ts'], ['other/src/b.ts', 'srcs/a.ts']);
+    check('./*.ts', ['a.ts'], ['src/a.ts']);
+    check('./src/*.ts', ['src/a.ts'], ['src/deep/a.ts', 'other/src/a.ts']);
+    check('./src/**/*.ts', ['src/a.ts', 'src/deep/a.ts'], ['a.ts']);
+    check('./', ['a.ts', 'src/a.ts'], []);
+    check('./src/**.ts', ['src/a.ts'], ['src/deep/a.ts']);
+    check('.\\src\\*.ts', ['src/a.ts'], ['src/deep/a.ts']);
+  });
+
+  it('resolves absolute, ../ and ~ patterns', () => {
+    const repoRoot = path.join(os.homedir(), 'work', 'repo');
+    const no = ['other/src/a.ts'];
+    check(path.join(repoRoot, 'src'), ['src/a.ts'], no, { repoRoot });
+    check(path.join(repoRoot, 'src') + '/*.ts', ['src/a.ts'], [...no, 'src/x/b.ts'], { repoRoot });
+    check('../repo/src', ['src/a.ts'], no, { repoRoot });
+    check('~/work/repo/src', ['src/a.ts'], no, { repoRoot });
+    check('..', ['src/a.ts', ...no], [], { repoRoot });
+    check('../elsewhere', [], ['src/a.ts', ...no], { repoRoot });
+    check('/src', [], ['src/a.ts', ...no], { repoRoot });
+    check('../repo/*.ts', ['a.ts'], ['src/a.ts'], { repoRoot });
+    check('../*/src', ['src/a.ts'], no, { repoRoot });
+  });
+
+  it('limits the names in an include list to the folders in it', () => {
+    const repoRoot = path.resolve('/absent/repo');
+    const list = `${path.join(repoRoot, 'src')}, *.ts`;
+    check(list, ['src/a.ts'], ['src/a.md', 'lib/b.ts'], { repoRoot, kind: 'include' });
+    check(list, ['src/a.md', 'lib/b.ts'], ['lib/b.md'], { repoRoot, kind: 'exclude' });
+    check('./src, *.ts', ['src/a.md', 'lib/b.ts'], ['lib/b.md'], { kind: 'include' });
+    check('./, *.ts', ['lib/b.ts'], ['lib/b.md'], { kind: 'include' });
+  });
+
+  it('resolves an absolute pattern through a symlink that leads into the repo', function () {
+    const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'gitdiff-glob-')));
+    try {
+      const repoRoot = path.join(tmp, 'real');
+      fs.mkdirSync(path.join(repoRoot, 'pkg'), { recursive: true });
+      const link = path.join(tmp, 'link');
+      try {
+        fs.symlinkSync(repoRoot, link, 'junction');
+      } catch {
+        this.skip();
+      }
+      // `gone` does not exist: a deleted file is a changed file too.
+      check(path.join(link, 'gone', 'a.ts'), ['gone/a.ts'], ['pkg/a.ts'], { repoRoot });
+      check(path.join(link, 'pkg') + '/*.ts', ['pkg/a.ts'], ['a.ts'], { repoRoot });
+      // A link inside the repo is a changed file itself, not what it leads to.
+      fs.symlinkSync(path.join(repoRoot, 'pkg'), path.join(repoRoot, 'inner'), 'junction');
+      check(path.join(link, 'inner'), ['inner'], ['pkg/a.ts'], { repoRoot });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('follows the letter case of the file system', () => {
+    check('*.TS', ['a.ts'], [], { ignoreCase: true });
+    check('*.TS', [], ['a.ts'], { ignoreCase: false });
+    check('./SRC', ['src/a.ts'], [], { ignoreCase: true });
+    check('./SRC', [], ['src/a.ts'], { ignoreCase: false });
+    const repoRoot = path.resolve('/absent/repo');
+    check(path.join(repoRoot, 'SRC'), ['src/a.ts'], [], { repoRoot, ignoreCase: true });
+    check(path.join(repoRoot, 'SRC'), [], ['src/a.ts'], { repoRoot, ignoreCase: false });
+    const linux = process.platform === 'linux';
+    assert.strictEqual(compilePatterns('*.TS')!.test('a.ts'), !linux);
   });
 
   it('treats comma-separated patterns as a union', () => {
-    const m = compilePatterns('*.ts, *.tsx,**/*.md')!;
-    assert.strictEqual(m.test('a.ts'), true);
-    assert.strictEqual(m.test('Component.tsx'), true);
-    assert.strictEqual(m.test('docs/note.md'), true);
-    assert.strictEqual(m.test('image.png'), false);
+    check(
+      '*.ts, *.tsx,**/*.md,,',
+      ['a.ts', 'Component.tsx', 'docs/note.md'],
+      ['image.png'],
+    );
   });
 
-  it('keeps commas inside brace alternation intact', () => {
-    // `*.{ts,tsx}` is a single brace-alt pattern. A naïve `split(',')` would
-    // wreck this; we must only split at the top level.
-    const m = compilePatterns('*.{ts,tsx}')!;
-    assert.strictEqual(m.test('a.ts'), true);
-    assert.strictEqual(m.test('Component.tsx'), true);
-    assert.strictEqual(m.test('src/deep/x.ts'), true);
-    assert.strictEqual(m.test('a.js'), false);
+  it('keeps commas inside braces and brackets', () => {
+    check('*.{ts,tsx}', ['a.ts', 'src/deep/x.tsx'], ['a.js']);
+    check('{src,{lib,auth}}/*, x.md', ['src/a', 'lib/a', 'auth/a', 'x.md'], ['web/a']);
+    check('[a,b].ts', ['a.ts', 'b.ts'], ['c.ts']);
+    check('*.{ts}', ['a.ts'], ['a.{ts}']);
+    check('x[{].ts, *.md', ['x{.ts', 'a.md'], ['x.ts']);
+    check('[{}].ts', ['{.ts', '}.ts'], ['[].ts', 'a.ts']);
   });
 
-  it('handles nested braces and escaped commas', () => {
-    const m = compilePatterns('src/{a,b}.{ts,tsx}, docs/x.md')!;
-    assert.strictEqual(m.test('src/a.ts'), true);
-    assert.strictEqual(m.test('src/b.tsx'), true);
-    assert.strictEqual(m.test('docs/x.md'), true);
-    assert.strictEqual(m.test('src/c.ts'), false);
+  it('takes syntax that VS Code globs lack literally', () => {
+    check('!a.ts', ['!a.ts'], ['a.ts', 'b.ts']);
+    check('#a.md', ['#a.md'], ['a.md']);
+    check('+(a|b).ts', ['+(a|b).ts'], ['a.ts', 'aa.ts']);
+    check('(group)', ['app/(group)/page.tsx'], ['app/group/page.tsx']);
   });
 
-  it('matches dotfiles when dot:true is on', () => {
-    const m = compilePatterns('.env')!;
-    assert.strictEqual(m.test('.env'), true);
-    assert.strictEqual(m.test('config/.env'), true);
-  });
-
-  it('skips an unparseable pattern but still applies others', () => {
-    // Pattern starting with `[` and never closing is invalid minimatch.
-    const m = compilePatterns('[invalid, *.ts');
-    assert.ok(m);
-    assert.strictEqual(m!.test('a.ts'), true);
+  it('throws on an unmatched brace or an unclosed bracket', () => {
+    assert.throws(() => compilePatterns('a, *.{ts'), /"\*\.\{ts" has no closing "}"/);
+    assert.throws(() => compilePatterns('*.ts, foo}'), /"foo}" has no opening "{"/);
+    assert.throws(() => compilePatterns('[ab'), /"\[ab" has no closing "]"/);
   });
 });

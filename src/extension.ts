@@ -9,7 +9,7 @@ import { multiDiffAvailable, planAllChanges, ChangeEntry } from './allChanges';
 import { RefPicker, type PickedRef } from './refPicker';
 import { decodeGitdiffUri, encodeGitdiffUri } from './util/uri';
 import { isBehindSymlink, samePath, workspaceUriMapper } from './util/workspacePath';
-import { ChangedFilesProvider, ChangedFile, VIEW_ID, filterFiles } from './changedFilesProvider';
+import { ChangedFilesProvider, ChangedFile, VIEW_ID } from './changedFilesProvider';
 import { BlameHoverProvider } from './blameHoverProvider';
 import { CurrentLineBlameController } from './currentLineBlame';
 import { OPEN_COMMIT_DIFF_COMMAND } from './blameFormat';
@@ -215,10 +215,9 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
         void vscode.window.showInformationMessage('GitDiff: set a comparison target first.');
         return;
       }
-      // Same filter pipeline the sidebar uses, so "all" means "all you can see".
-      const { files } = await filterFiles(changedFiles.getAllFiles(), changedFiles.getFilter());
+      const { files, error } = await changedFiles.getVisibleFiles();
       if (files.length === 0) {
-        void vscode.window.showInformationMessage('GitDiff: no changed files to show.');
+        void vscode.window.showInformationMessage(`GitDiff: ${error ?? 'no changed files to show.'}`);
         return;
       }
       const entries = planAllChanges(files, target, repoRoot);

@@ -1,105 +1,189 @@
+import * as os from 'os';
+import * as path from 'path';
 import * as M from 'minimatch';
+import { canonicalize, contains } from './workspacePath';
 
 export interface GlobMatcher {
   test(repoRelPath: string): boolean;
 }
 
-type IMinimatch = InstanceType<typeof M.Minimatch>;
+export interface GlobOptions {
+  /**
+   * In an include list, a folder limits the names next to it: `../repo/src, *.ts`
+   * is the `*.ts` files in that folder. In an exclude list, each pattern counts
+   * by itself. Defaults to `exclude`.
+   */
+  kind?: 'include' | 'exclude';
+  /** The folder that `./` and `../` patterns start from. */
+  repoRoot?: string;
+  /** Defaults to what VS Code does for local files: only Linux is case-sensitive. */
+  ignoreCase?: boolean;
+}
 
 /**
- * Compile a VSCode-Search-style comma-separated pattern list into a matcher.
+ * Compile a comma-separated pattern list the way VS Code Search compiles its
+ * "files to include" / "files to exclude" inputs (`QueryBuilder.parseSearchPaths`
+ * in the VS Code source). The inputs take globs only: no regular expressions,
+ * and plain text is a whole file or folder name, not a substring.
  *
- * Plain text also matches case-insensitive substrings of the repository-relative path.
- * Existing path rules:
- *  - bare segment without `/` or `*` (e.g. `node_modules`) → match anywhere
- *    in the tree (`{name,**\/name,name/**,**\/name/**}`)
- *  - trailing `/` (e.g. `src/`) → everything under that folder (`src/**`)
- *  - patterns containing `/` or `*` are used as-is (so `**\/*.ts`, `*.md`,
- *    `src/**\/*.test.ts` all behave like the user expects)
+ *  - `name`, `a/b`, `*.ts` match at any depth, as a file or as a folder with
+ *    everything below it. A trailing slash changes nothing.
+ *  - A leading dot stands for a suffix: `.ts` means `*.ts`.
+ *  - `./x`, `../x`, `~/x` and absolute paths match only at that location.
  *
  * Returns undefined when the input is empty, so callers can short-circuit
- * (no matcher == no filter).
+ * (no matcher == no filter). Throws on a malformed pattern, with a message for
+ * the user.
  */
-export function compilePatterns(input: string | undefined): GlobMatcher | undefined {
-  if (!input) return undefined;
-  const patterns = splitTopLevelCommas(input)
-    .map((p) => p.trim())
-    .filter((p) => p.length > 0);
-  if (patterns.length === 0) return undefined;
+export function compilePatterns(
+  input: string | undefined,
+  options: GlobOptions = {},
+): GlobMatcher | undefined {
+  const segments = splitPatterns(input ?? '').map(untildify);
+  if (segments.length === 0) return undefined;
 
-  const matchers: IMinimatch[] = [];
-  const keywords: string[] = [];
-  for (const raw of patterns) {
-    // Paths, glob syntax and escapes keep their original minimatch semantics.
-    if (!/[/\\*?[\]{}]|^!|[+@!]\(/.test(raw)) {
-      keywords.push(raw.toLowerCase());
-    }
+  const root = options.repoRoot ?? path.resolve('/');
+  const ignoreCase = options.ignoreCase ?? process.platform !== 'linux';
+  const paths = segments.filter(isSearchPath);
+  const names = segments.filter((s) => !isSearchPath(s)).map((s) => anywhereTest(s, ignoreCase));
+  const limit = options.kind === 'include' && paths.length > 0;
+  const tests = paths.map((s) => searchPathTest(s, root, ignoreCase, limit ? names : []));
+  return { test: anyOf(limit ? tests : [...tests, ...names]) };
+}
 
-    const expanded = expandPattern(raw);
-    try {
-      // matchBase: a pattern that contains no slashes (e.g. `*.ts`) also
-      // matches against the basename of every multi-segment path. VSCode's
-      // Search treats `*.ts` and `**/*.ts` the same — without this, slashless
-      // wildcard patterns silently miss everything under a subdirectory.
-      matchers.push(new M.Minimatch(expanded, { dot: true, nocomment: true, matchBase: true }));
-    } catch {
-      // Skip patterns minimatch can't parse rather than poisoning the whole list.
-    }
+type PathTest = (repoRelPath: string) => boolean;
+
+function anyOf(tests: PathTest[]): PathTest {
+  return (p) => tests.some((matches) => matches(p));
+}
+
+function anywhereTest(segment: string, ignoreCase: boolean): PathTest {
+  let p = segment.replace(/\/+$/, '').replace(/\\+$/, '');
+  if (p.startsWith('.')) p = '*' + p;
+  return globTest(
+    withFolder(`**/${p}`).map((g) => g.replace(/\*\*\/\*\*/g, '**')),
+    ignoreCase,
+  );
+}
+
+/**
+ * `../repo/src/*.ts` → the folder `../repo/src`, and the glob `*.ts` inside it.
+ * A file in the folder passes if it matches the glob or one of `names`, or if
+ * there is neither.
+ */
+function searchPathTest(
+  segment: string,
+  root: string,
+  ignoreCase: boolean,
+  names: PathTest[],
+): PathTest {
+  const p = segment.replace(/\\/g, '/').replace(/^\.(\/|$)/, '');
+  // `./x` is the glob `x` in the root.
+  const inRoot = !isSearchPath(p);
+  const globAt = p.search(/[*?{}()[\]]/);
+  const split = inRoot ? 0 : globAt === -1 ? p.length : p.lastIndexOf('/', globAt) + 1;
+  const glob = p.slice(split);
+  const tests = glob ? [globTest(withFolder(glob), ignoreCase), ...names] : names;
+  const inFolder = tests.length > 0 ? anyOf(tests) : () => true;
+  if (inRoot) return inFolder;
+
+  const realRoot = canonicalize(root);
+  const folder = physicalPath(path.resolve(root, p.slice(0, split)), realRoot);
+  if (contains(folder, realRoot)) {
+    const above = toSlashes(path.relative(folder, realRoot));
+    return (relPath) => inFolder(above ? `${above}/${relPath}` : relPath);
   }
-  if (matchers.length === 0 && keywords.length === 0) return undefined;
-  return {
-    test(p: string): boolean {
-      if (keywords.length > 0) {
-        const lowerPath = p.toLowerCase();
-        if (keywords.some((keyword) => lowerPath.includes(keyword))) return true;
-      }
-
-      for (const m of matchers) {
-        if (m.match(p)) return true;
-      }
-      return false;
-    },
+  if (!contains(realRoot, folder)) return () => false;
+  // Not `path.relative` per file: on Windows it always ignores the case.
+  const fold = (s: string): string => (ignoreCase ? s.toLowerCase() : s);
+  const prefix = fold(toSlashes(path.relative(realRoot, folder)));
+  return (relPath) => {
+    const rel = fold(relPath);
+    if (rel === prefix) return tests.length === 0;
+    return rel.startsWith(prefix + '/') && inFolder(rel.slice(prefix.length + 1));
   };
 }
 
 /**
- * Split on commas only at the *top* level — commas inside `{a,b}` brace
- * alternation are part of the glob and must not be treated as pattern
- * separators. Without this, `*.{ts,tsx}` would split into `*.{ts` and `tsx}`
- * and silently match nothing. Backslashes escape the next character.
+ * Git reports physical paths, but the user can type a path through a symlink
+ * that leads into the repo. Resolves only that link: a link inside the repo is
+ * a changed file of its own.
  */
-export function splitTopLevelCommas(input: string): string[] {
+function physicalPath(p: string, realRoot: string): string {
+  const parent = path.dirname(p);
+  if (parent !== p) {
+    const real = physicalPath(parent, realRoot);
+    if (contains(realRoot, real)) return path.join(real, path.basename(p));
+  }
+  return canonicalize(p);
+}
+
+function toSlashes(p: string): string {
+  return p.split(path.sep).join('/');
+}
+
+/** The glob, and everything below a folder that it matches. */
+function withFolder(glob: string): string[] {
+  const g = glob.replace(/\/+$/, '');
+  return [g, `${g}/**`];
+}
+
+function globTest(globs: string[], ignoreCase: boolean): PathTest {
+  const matchers = globs.map(
+    (glob) =>
+      new M.Minimatch(unwrapSingleBraces(glob), {
+        dot: true,
+        nocase: ignoreCase,
+        // `**.ts` has no slash, so it applies to the file name.
+        matchBase: glob.startsWith('**'),
+        // VS Code globs do not have this syntax.
+        noext: true,
+        nocomment: true,
+        nonegate: true,
+      }),
+  );
+  return (p) => matchers.some((m) => m.match(p));
+}
+
+/** `*.{ts}` → `*.ts`: minimatch takes braces around a single choice literally. */
+function unwrapSingleBraces(glob: string): string {
+  return glob.replace(/(\[[^\]]*\])|\{([^{},]*)\}/g, (_all, brackets, choice) => brackets ?? choice);
+}
+
+/** An absolute path, or one that starts with `./` or `../`. */
+function isSearchPath(segment: string): boolean {
+  return path.isAbsolute(segment) || /^\.\.?([/\\]|$)/.test(segment);
+}
+
+function untildify(segment: string): string {
+  return segment.replace(/^~(?=$|[/\\])/, () => os.homedir());
+}
+
+function malformed(pattern: string, missing: string): Error {
+  return new Error(`Invalid file pattern: "${pattern.trim()}" has no ${missing}.`);
+}
+
+/** Split on the commas that are not inside `{a,b}` or `[a,b]`. */
+function splitPatterns(input: string): string[] {
   const out: string[] = [];
-  let depth = 0;
+  let braces = 0;
+  let inBrackets = false;
   let cur = '';
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i];
-    if (ch === '\\' && i + 1 < input.length) {
-      cur += ch + input[++i];
-      continue;
-    }
-    if (ch === '{') depth++;
-    else if (ch === '}') depth = Math.max(0, depth - 1);
-    else if (ch === ',' && depth === 0) {
+  for (const ch of input) {
+    if (ch === ',' && braces === 0 && !inBrackets) {
       out.push(cur);
       cur = '';
       continue;
     }
+    if (inBrackets) inBrackets = ch !== ']';
+    else if (ch === '[') inBrackets = true;
+    else if (ch === '{') braces++;
+    else if (ch === '}') braces--;
     cur += ch;
+    if (braces < 0) throw malformed(cur, 'opening "{"');
   }
   out.push(cur);
-  return out;
-}
-
-function expandPattern(pattern: string): string {
-  let p = pattern;
-  // `src/` → everything inside src
-  if (p.endsWith('/')) {
-    return p + '**';
-  }
-  // Bare segment like `node_modules` or `README.md` — match anywhere.
-  if (!p.includes('/') && !p.includes('*') && !p.includes('?')) {
-    return `{${p},**/${p},${p}/**,**/${p}/**}`;
-  }
-  return p;
+  if (inBrackets) throw malformed(cur, 'closing "]"');
+  if (braces > 0) throw malformed(cur, 'closing "}"');
+  return out.map((s) => s.trim()).filter((s) => s.length > 0);
 }
