@@ -39,15 +39,20 @@ export function compilePatterns(
   input: string | undefined,
   options: GlobOptions = {},
 ): GlobMatcher | undefined {
-  const segments = splitPatterns(input ?? '').map(untildify);
+  // VS Code takes every backslash as a separator, never as an escape.
+  const segments = splitPatterns((input ?? '').replace(/\\/g, '/')).map(untildify);
   if (segments.length === 0) return undefined;
 
-  const root = options.repoRoot ?? path.resolve('/');
-  const ignoreCase = options.ignoreCase ?? process.platform !== 'linux';
+  const {
+    repoRoot = path.resolve('/'),
+    ignoreCase = process.platform !== 'linux',
+    kind = 'exclude',
+  } = options;
+  const opts = { repoRoot, ignoreCase, kind };
   const paths = segments.filter(isSearchPath);
-  const names = segments.filter((s) => !isSearchPath(s)).map((s) => anywhereTest(s, ignoreCase));
-  const limit = options.kind === 'include' && paths.length > 0;
-  const tests = paths.map((s) => searchPathTest(s, root, ignoreCase, limit ? names : []));
+  const names = segments.filter((s) => !isSearchPath(s)).map((s) => anywhereTest(s, opts));
+  const limit = kind === 'include' && paths.length > 0;
+  const tests = paths.map((s) => searchPathTest(s, opts, limit ? names : []));
   return { test: anyOf(limit ? tests : [...tests, ...names]) };
 }
 
@@ -57,13 +62,11 @@ function anyOf(tests: PathTest[]): PathTest {
   return (p) => tests.some((matches) => matches(p));
 }
 
-function anywhereTest(segment: string, ignoreCase: boolean): PathTest {
-  let p = segment.replace(/\/+$/, '').replace(/\\+$/, '');
+function anywhereTest(segment: string, opts: Required<GlobOptions>): PathTest {
+  let p = segment.replace(/\/+$/, '');
   if (p.startsWith('.')) p = '*' + p;
-  return globTest(
-    withFolder(`**/${p}`).map((g) => g.replace(/\*\*\/\*\*/g, '**')),
-    ignoreCase,
-  );
+  const [glob, below] = [`**/${p}`, `**/${p}/**`].map((g) => g.replace(/\*\*\/\*\*/g, '**'));
+  return globTest(glob, below, opts);
 }
 
 /**
@@ -73,29 +76,29 @@ function anywhereTest(segment: string, ignoreCase: boolean): PathTest {
  */
 function searchPathTest(
   segment: string,
-  root: string,
-  ignoreCase: boolean,
+  opts: Required<GlobOptions>,
   names: PathTest[],
 ): PathTest {
-  const p = segment.replace(/\\/g, '/').replace(/^\.(\/|$)/, '');
-  // `./x` is the glob `x` in the root.
-  const inRoot = !isSearchPath(p);
+  // `./x` is the glob `x` in the root. A lone `.` is a name that no file has.
+  const inRoot = /^\.(\/|$)/.test(segment);
+  const p = segment.replace(/^\.\//, '');
   const globAt = p.search(/[*?{}()[\]]/);
   const split = inRoot ? 0 : globAt === -1 ? p.length : p.lastIndexOf('/', globAt) + 1;
-  const glob = p.slice(split);
-  const tests = glob ? [globTest(withFolder(glob), ignoreCase), ...names] : names;
+  const glob = p.slice(split).replace(/\/+$/, '');
+  const below = glob.endsWith('**') ? glob : `${glob}/**`;
+  const tests = glob ? [globTest(glob, below, opts), ...names] : names;
   const inFolder = tests.length > 0 ? anyOf(tests) : () => true;
   if (inRoot) return inFolder;
 
-  const realRoot = canonicalize(root);
-  const folder = physicalPath(path.resolve(root, p.slice(0, split)), realRoot);
+  const realRoot = canonicalize(opts.repoRoot);
+  const folder = physicalPath(path.resolve(opts.repoRoot, p.slice(0, split)), realRoot);
   if (contains(folder, realRoot)) {
     const above = toSlashes(path.relative(folder, realRoot));
     return (relPath) => inFolder(above ? `${above}/${relPath}` : relPath);
   }
   if (!contains(realRoot, folder)) return () => false;
   // Not `path.relative` per file: on Windows it always ignores the case.
-  const fold = (s: string): string => (ignoreCase ? s.toLowerCase() : s);
+  const fold = (s: string): string => (opts.ignoreCase ? s.toLowerCase() : s);
   const prefix = fold(toSlashes(path.relative(realRoot, folder)));
   return (relPath) => {
     const rel = fold(relPath);
@@ -122,13 +125,16 @@ function toSlashes(p: string): string {
   return p.split(path.sep).join('/');
 }
 
-/** The glob, and everything below a folder that it matches. */
-function withFolder(glob: string): string[] {
-  const g = glob.replace(/\/+$/, '');
-  return [g, `${g}/**`];
-}
-
-function globTest(globs: string[], ignoreCase: boolean): PathTest {
+/**
+ * Tests a glob, and the one that VS Code adds for the contents of a folder. For
+ * `src**` the two are the same, but an excluded folder goes with its contents.
+ */
+function globTest(
+  glob: string,
+  below: string,
+  { ignoreCase, kind }: Required<GlobOptions>,
+): PathTest {
+  const globs = [glob, kind === 'exclude' ? `${glob}/**` : below];
   const matchers = globs.map(
     (glob) =>
       new M.Minimatch(unwrapSingleBraces(glob), {
@@ -152,11 +158,11 @@ function unwrapSingleBraces(glob: string): string {
 
 /** An absolute path, or one that starts with `./` or `../`. */
 function isSearchPath(segment: string): boolean {
-  return path.isAbsolute(segment) || /^\.\.?([/\\]|$)/.test(segment);
+  return path.isAbsolute(segment) || /^\.\.?(\/|$)/.test(segment);
 }
 
 function untildify(segment: string): string {
-  return segment.replace(/^~(?=$|[/\\])/, () => os.homedir());
+  return segment.replace(/^~(?=$|\/)/, () => toSlashes(os.homedir()));
 }
 
 function malformed(pattern: string, missing: string): Error {
