@@ -1,6 +1,7 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
 import {
+  activeTabLabel,
   captureMessages,
   closeAllTabs,
   commit,
@@ -8,6 +9,7 @@ import {
   makeRepo,
   realRepoPath,
   settle,
+  waitFor,
   withInputBoxReturning,
   withQuickPickPicking,
   withQuickPickQueue,
@@ -69,16 +71,6 @@ describe('gitdiff e2e', function () {
   });
 
   describe('Inline current-line blame', () => {
-    // Poll the test seam instead of fixed sleeps — keeps it stable on slow
-    // (xvfb / Windows) CI runners.
-    async function waitFor(pred: () => boolean, ms = 6000): Promise<boolean> {
-      for (let w = 0; w <= ms; w += 100) {
-        if (pred()) return true;
-        await settle(100);
-      }
-      return pred();
-    }
-
     it('annotates the cursor line of a working-tree file with author, date, subject', async () => {
       const root = makeRepo();
       const fp = path.join(root, 'inline.js');
@@ -822,6 +814,56 @@ describe('gitdiff e2e', function () {
       );
       const active = vscode.window.tabGroups.activeTabGroup.activeTab;
       assert.ok(!(active?.input instanceof vscode.TabInputTextDiff));
+    });
+
+    it('compares the file of a diff whose file was deleted', async () => {
+      const root = makeRepo();
+      const filePath = path.join(root, 'gone.txt');
+      fs.writeFileSync(filePath, 'v1\n');
+      commit(root, 'init');
+      git(root, ['branch', 'other']);
+      fs.rmSync(filePath);
+      for (const branch of ['main', 'other']) {
+        // The second round has no argument, so it starts from the first diff.
+        const args = branch === 'main' ? [vscode.Uri.file(filePath)] : [];
+        await withQuickPickPicking(
+          (i) => typeof i.label === 'string' && i.label.includes(branch),
+          () => vscode.commands.executeCommand('gitdiff.compareWithBranch', ...args),
+        );
+        assert.ok(await waitFor(() => activeTabLabel().includes(branch)), activeTabLabel());
+      }
+    });
+
+    it('compares the active file when its editor is not a text editor', async () => {
+      const root = makeRepo();
+      const filePath = path.join(root, 'nb.ipynb');
+      const notebook = (src: string): string =>
+        JSON.stringify({
+          cells: [{ cell_type: 'markdown', metadata: {}, source: [src] }],
+          metadata: {},
+          nbformat: 4,
+          nbformat_minor: 2,
+        });
+      fs.writeFileSync(filePath, notebook('one'));
+      commit(root, 'init');
+      fs.writeFileSync(filePath, notebook('two'));
+      await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(filePath));
+      const isNotebook = (): boolean =>
+        vscode.window.tabGroups.activeTabGroup.activeTab?.input instanceof vscode.TabInputNotebook;
+      assert.ok(await waitFor(isNotebook), 'expected a notebook tab');
+
+      const cap = captureMessages();
+      let reachedPicker = false;
+      try {
+        await withQuickPickPicking(
+          () => ((reachedPicker = true), false),
+          () => vscode.commands.executeCommand('gitdiff.compareWithBranch'),
+        );
+      } finally {
+        cap.restore();
+      }
+      assert.deepStrictEqual(cap.infos, []);
+      assert.ok(reachedPicker, 'expected the branch picker');
     });
 
     it('rejects a path outside any git repo with an error', async () => {

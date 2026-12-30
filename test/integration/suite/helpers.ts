@@ -426,3 +426,19 @@ export async function closeAllTabs(): Promise<void> {
 export async function settle(ms = 200): Promise<void> {
   await new Promise((r) => setTimeout(r, ms));
 }
+
+/**
+ * Polls instead of a fixed sleep, which keeps a test stable on slow (xvfb /
+ * Windows) CI runners.
+ */
+export async function waitFor(pred: () => boolean, ms = 6000): Promise<boolean> {
+  for (let w = 0; w <= ms; w += 100) {
+    if (pred()) return true;
+    await settle(100);
+  }
+  return pred();
+}
+
+export function activeTabLabel(): string {
+  return vscode.window.tabGroups.activeTabGroup.activeTab?.label ?? '';
+}

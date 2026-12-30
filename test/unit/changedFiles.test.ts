@@ -68,31 +68,33 @@ describe('filterFiles (path-only)', () => {
     assert.deepStrictEqual(paths, ['src/a.ts', 'vendor/b.ts']);
   });
 
-  it('applies filename keywords to both include and exclude', async () => {
-    const auth = file('middleware/third_party_auth.go');
+  it('does not exclude a file whose name merely contains the text', async () => {
     const out = await filterFiles(
-      [auth, file('middleware/third_party_rate_limit.go'), file('utils/main.go')],
-      { ...blankFilter, include: 'THIRD_PARTY_', exclude: 'Rate_Limit' },
+      [file('contest.go'), file('latest.ts'), file('test/a.go')],
+      { ...blankFilter, exclude: 'test' },
     );
-    assert.deepStrictEqual(out.files, [auth]);
+    assert.deepStrictEqual(
+      out.files.map((f: ChangedFile) => f.relPath),
+      ['contest.go', 'latest.ts'],
+    );
   });
 
-  it('includes files by partial directory name and excludes by filename', async () => {
-    const report = file('middleware/report.go');
+  it('resolves absolute path filters against the repo root', async () => {
+    const root = path.resolve('/absent');
     const out = await filterFiles(
-      [report, file('middleware/third_party_auth.go'), file('handler/report.go')],
-      { ...blankFilter, include: 'middle', exclude: 'party' },
+      [file('src/a.ts'), file('lib/src/b.ts')],
+      { ...blankFilter, include: path.join(root, 'src') },
+      { repoRoot: root },
     );
-    assert.deepStrictEqual(out.files, [report]);
+    assert.deepStrictEqual(out.files.map((f: ChangedFile) => f.relPath), ['src/a.ts']);
   });
 
-  it('excludes a partial directory name from mixed keyword and glob results', async () => {
-    const auth = file('handler/auth.go');
-    const out = await filterFiles(
-      [auth, file('middleware/third_party_auth.go'), file('src/Middleware/index.ts')],
-      { ...blankFilter, include: 'auth, *.ts', exclude: 'MIDDLE' },
-    );
-    assert.deepStrictEqual(out.files, [auth]);
+  it('reports a malformed pattern and lists nothing', async () => {
+    for (const key of ['include', 'exclude']) {
+      const out = await filterFiles([file('a.ts')], { ...blankFilter, [key]: '*.{ts' });
+      assert.deepStrictEqual(out.files, []);
+      assert.match(out.error, /"\*\.\{ts" has no closing "}"/);
+    }
   });
 
   it('include and exclude can combine', async () => {

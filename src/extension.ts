@@ -9,7 +9,7 @@ import { multiDiffAvailable, planAllChanges, ChangeEntry } from './allChanges';
 import { RefPicker, type PickedRef } from './refPicker';
 import { decodeGitdiffUri, encodeGitdiffUri } from './util/uri';
 import { isBehindSymlink, samePath, workspaceUriMapper } from './util/workspacePath';
-import { ChangedFilesProvider, ChangedFile, VIEW_ID, filterFiles } from './changedFilesProvider';
+import { ChangedFilesProvider, ChangedFile, VIEW_ID } from './changedFilesProvider';
 import { BlameHoverProvider } from './blameHoverProvider';
 import { CurrentLineBlameController } from './currentLineBlame';
 import { OPEN_COMMIT_DIFF_COMMAND } from './blameFormat';
@@ -215,10 +215,9 @@ export function activate(context: vscode.ExtensionContext): GitDiffExports {
         void vscode.window.showInformationMessage('GitDiff: set a comparison target first.');
         return;
       }
-      // Same filter pipeline the sidebar uses, so "all" means "all you can see".
-      const { files } = await filterFiles(changedFiles.getAllFiles(), changedFiles.getFilter());
+      const { files, error } = await changedFiles.getVisibleFiles();
       if (files.length === 0) {
-        void vscode.window.showInformationMessage('GitDiff: no changed files to show.');
+        void vscode.window.showInformationMessage(`GitDiff: ${error ?? 'no changed files to show.'}`);
         return;
       }
       const entries = planAllChanges(files, target, repoRoot);
@@ -417,12 +416,34 @@ async function runCompare(
   opener: DiffOpener,
   changedFiles: ChangedFilesProvider,
 ): Promise<void> {
-  const target = uri ?? vscode.window.activeTextEditor?.document.uri;
+  const target = uri ?? activeFileUri();
   if (!target) {
     void vscode.window.showInformationMessage('Open a file from your workspace first.');
     return;
   }
   await runCompareForUri(target, mode, picker, opener, changedFiles);
+}
+
+/**
+ * The file that a command without an argument is about. The active text editor
+ * is not enough: it is the read-only `gitdiff:` document when the left side of
+ * a diff has the focus, and a notebook or custom editor has none for the file.
+ */
+function activeFileUri(): vscode.Uri | undefined {
+  const editor = vscode.window.activeTextEditor?.document.uri;
+  if (editor?.scheme === 'file') return editor;
+  const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+  if (input instanceof vscode.TabInputTextDiff || input instanceof vscode.TabInputNotebookDiff) {
+    return workingFileUri({ left: input.original, right: input.modified });
+  }
+  if (
+    input instanceof vscode.TabInputText ||
+    input instanceof vscode.TabInputNotebook ||
+    input instanceof vscode.TabInputCustom
+  ) {
+    return input.uri;
+  }
+  return editor;
 }
 
 async function runCompareForUri(
@@ -474,7 +495,7 @@ function pickRef(mode: Mode, picker: RefPicker, fileUri: vscode.Uri) {
 export function pickAnyWorkspaceFileUri(): vscode.Uri | undefined {
   const folder = vscode.workspace.workspaceFolders?.[0];
   const folderUri = folder?.uri.scheme === 'file' ? folder.uri : undefined;
-  const active = vscode.window.activeTextEditor?.document.uri;
+  const active = activeFileUri();
   if (active && active.scheme === 'file') {
     // No workspace folder to fall back to (a loose file window): the active
     // file is the only thing we can resolve from.
